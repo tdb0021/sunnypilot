@@ -17,6 +17,7 @@ ACCEL_BOOST_BUILD, ACCEL_BOOST_RELEASE = 0.2, 1.0  # m/s^3
 BRAKE_PROB = (0.1, 0.3)  # the model's brake press in 4 s: it wants to slow
 GAS_PROB = (0.6, 0.8)  # predicts a human gas press at this hypothesis at about 23%
 CURVE_LAT_ACCEL = (1.5, 2.5)
+LEAD_SPEED_DELTA = (-0.5, 0.5)  # vEgo - vLead in m/s: full boost below the first, none above the second
 
 
 def get_boost_max(personality=log.LongitudinalPersonality.standard):
@@ -60,6 +61,10 @@ class AccelBoostSP:
     want = max(float(np.interp(brake_probs[1], BRAKE_PROB, [1.0, 0.0])), float(np.interp(gas_probs[1], GAS_PROB, [0.0, 1.0])))
     want = 0.0 if model.action.shouldStop else want
     want *= float(np.interp(abs(model.action.desiredCurvature) * sm['carState'].vEgo ** 2, CURVE_LAT_ACCEL, [1.0, 0.0]))
+    lead = sm['radarState'].leadOne
+    if lead.present:
+      # No boost once we are at or above the lead's speed: it would only close the gap.
+      want *= float(np.interp(sm['carState'].vEgo - lead.vLead, LEAD_SPEED_DELTA, [1.0, 0.0]))
     target = want * get_boost_max(sm['selfdriveState'].personality)
     self.boost = float(np.clip(target, self.boost - ACCEL_BOOST_RELEASE * DT_MDL, self.boost + ACCEL_BOOST_BUILD * DT_MDL))
     speed_scale = np.interp(sm['carState'].vEgo, [ACCEL_BOOST_MIN_SPEED, 2 * ACCEL_BOOST_MIN_SPEED], [0.0, 1.0])
