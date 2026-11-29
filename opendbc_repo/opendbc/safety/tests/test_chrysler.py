@@ -120,8 +120,56 @@ class TestChryslerRamDTSafety(TestChryslerSafety):
   def _lkas_button_msg(self, enabled):
     values = {"LKAS_Button": enabled}
     return self.packer.make_can_msg_safety("Center_Stack_2", 0, values)
-class TestChryslerRamHDSafety(TestChryslerSafety):
+class ChryslerRamHDButtonFilterBase:
+  """Ram HD wheel buttons, as seen by the DASM on bus 2.
+
+  Long off: stock forwarding (bus 0 -> 2), and only a cancel (or a set button while controls are
+  allowed) may be sent. Long on: the panda no longer forwards the buttons to the DASM, and
+  openpilot sends every real frame itself with accel/decel/resume cleared.
+  """
+
+  BUTTON_ADDR = 0x23A
+  OTHER_BUTTON_ADDR = 0x23B
+  BUTTON_BUS = 0
+  SET_MASK = 0x1C  # ACC_Accel | ACC_Decel | ACC_Resume
+
+  def _button_bytes(self, byte0, byte1=0):
+    return common.make_msg(2, self.BUTTON_ADDR, 3, bytes([byte0, byte1, 0]))
+
+  def test_buttons_forwarded_to_dasm_unless_long(self):
+    blocked = self.FILTER_ACTIVE
+    self.assertEqual(-1 if blocked else 2, self.safety.safety_fwd_hook(self.BUTTON_BUS, self.BUTTON_ADDR))
+    # the DASM side is never blocked, and the other button address is always stock forwarded
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, self.BUTTON_ADDR))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.OTHER_BUTTON_ADDR))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, self.OTHER_BUTTON_ADDR))
+
+  def test_buttons_on_dasm_bus_flag_relay_malfunction_only_when_long(self):
+    self._rx(common.make_msg(2, self.BUTTON_ADDR, 3))
+    self.assertEqual(self.FILTER_ACTIVE, self.safety.get_relay_malfunction())
+
+  def test_filtered_frames_tx_rules(self):
+    # Every byte 0 value, with and without controls allowed, on bus 2.
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      for byte0 in range(256):
+        for byte1 in (0x00, 0x01, 0xF0, 0xF1):
+          with self.subTest(controls_allowed=controls_allowed, byte0=byte0, byte1=byte1):
+            set_cleared = (byte0 & self.SET_MASK) == 0
+            single_set = byte0 in (0x04, 0x08, 0x10)
+            expected = (byte0 == 0x01) or (self.FILTER_ACTIVE and set_cleared) or (single_set and controls_allowed)
+            self.assertEqual(expected, self._tx(self._button_bytes(byte0, byte1)))
+
+  def test_filtered_frames_wrong_bus_or_length_rejected(self):
+    for bus in (0, 1):
+      self.assertFalse(self._tx(common.make_msg(bus, self.BUTTON_ADDR, 3, b"\x00\x00\x00")))
+    self.assertFalse(self._tx(common.make_msg(2, self.BUTTON_ADDR, 8)))
+    self.assertFalse(self._tx(common.make_msg(2, self.BUTTON_ADDR, 2, b"\x00\x00")))
+
+
+class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, TestChryslerSafety):
   DBC = "chrysler_ram_hd_generated"
+  FILTER_ACTIVE = False
 
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_HD
 
@@ -149,6 +197,8 @@ class TestChryslerRamHDSafety(TestChryslerSafety):
 
 class TestChryslerRamHDAltButtonSafety(TestChryslerRamHDSafety):
   TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2]]
+  BUTTON_ADDR = 0x23B
+  OTHER_BUTTON_ADDR = 0x23A
 
   def setUp(self):
     libsafety_py.libsafety.set_current_safety_param_sp(ChryslerSafetyFlagsSP.RAM_HD_ALT_BUTTONS)
@@ -479,16 +529,22 @@ class TestChryslerRamDTLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
 
 class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChryslerRamHDSafety):
   TX_MSGS = [[0x275, 0], [0x276, 0], [0x23A, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271)}
-  FWD_BLACKLISTED_ADDRS = {2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
+  # The wheel buttons (0x23A, bus 0) are not forwarded to the DASM on bus 2 in long: openpilot re-sends them.
+  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23A,)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x23A], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_HD | ChryslerSafetyFlags.LONG
+  FILTER_ACTIVE = True
   # (740 + 500) / 0.25 = 4960. Pacifica and Ram 1500 stay at 500 Nm.
   MAX_ENGINE_TORQUE = 740.0
 
 
 class TestChryslerRamHDAltButtonLongitudinalSafety(TestChryslerRamHDLongitudinalSafety):
   TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23B,)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x23B], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
   BUTTON_MSG = "CRUISE_BUTTONS_ALT"
+  BUTTON_ADDR = 0x23B
+  OTHER_BUTTON_ADDR = 0x23A
 
   def setUp(self):
     libsafety_py.libsafety.set_current_safety_param_sp(ChryslerSafetyFlagsSP.RAM_HD_ALT_BUTTONS)
