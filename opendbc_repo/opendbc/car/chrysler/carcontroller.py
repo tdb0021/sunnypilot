@@ -3,7 +3,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
-from opendbc.car.chrysler.values import RAM_DT, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
+from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
 from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
@@ -58,7 +58,15 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     lkas_active = CC.latActive and self.lkas_control_bit_prev
 
     # cruise buttons
-    if (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
+    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in RAM_HD:
+      # The panda does not forward the wheel buttons to the stock ACC module (DASM, bus 2) in this mode.
+      # Re-send every real frame with SET cleared, so Set+/Set-/Resume cannot engage stock ACC. Cancel,
+      # on/off and distance pass. Stock ACC that is still active (for example left over from before
+      # openpilot started) is canceled in the same frame, with the real counter.
+      cancel = CC.cruiseControl.cancel or CS.stock_acc_active
+      for real in CS.cruise_button_frames:
+        can_sends.append(chryslercan.create_cruise_buttons_mirror(self.packer, CS.cruise_btns, 2, real, cancel))
+    elif (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
       das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
 
       # ACC cancellation. Stock ACC on the DASM bus engages from forwarded buttons;

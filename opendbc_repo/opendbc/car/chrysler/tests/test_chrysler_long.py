@@ -5,6 +5,7 @@ import numpy as np
 from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.carcontroller import torque_base, torque_gain
 from opendbc.car.chrysler.interface import CarInterface
 from opendbc.car.chrysler.values import CAR, DBC, CarControllerParams, ChryslerSafetyFlags
@@ -141,11 +142,9 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertTrue(CS.cruiseState.enabled)
 
   def test_stock_acc_cancel_rate_limit(self):
-    # 0x23A present selects the standard HD buttons. An empty fingerprint uses the alt address.
-    fingerprint = gen_empty_fingerprint()
-    fingerprint[0][0x23A] = 8
-    CP = CarInterface.get_params(CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release=False, docs=False)
-    CP_SP = CarInterface.get_params_sp(CP, CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
+    # Ram 1500 long keeps the standalone stock-ACC cancel (the panda still forwards its buttons).
+    # Ram HD long sends it in the mirrored button frame instead, see TestChryslerCruiseButtonMirror.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
     CI = CarInterface(CP, CP_SP)
     CI.update([])
     self.assertEqual(CI.CS.cruise_btns, "CRUISE_BUTTONS")
@@ -154,12 +153,11 @@ class TestChryslerLongitudinal(unittest.TestCase):
     sent_at = []
     for i in range(20):
       _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
-      buttons = [msg for msg in sends if msg[0] == 0x23A]
+      buttons = [msg for msg in sends if msg[0] == 0xB1]
       if not buttons:
         continue
       self.assertEqual(len(buttons), 1)
       addr, dat, bus = buttons[0]
-      self.assertEqual(addr, 0x23A)
       self.assertEqual(bus, 2)
       self.assertEqual(dat[0] & 0x1, 1)
       sent_at.append(i)
@@ -169,7 +167,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CI.CS.stock_acc_active = False
     for _ in range(20):
       _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
-      self.assertFalse(any(msg[0] == 0x23A for msg in sends))
+      self.assertFalse(any(msg[0] == 0xB1 for msg in sends))
 
   def test_ram_hd_safety_flag_includes_platform(self):
     CP, _ = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
@@ -937,3 +935,244 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = 1.0
     _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
     self.assertFalse(any(msg[0] == 0x1F4 for msg in sends))
+
+
+def _crc8_j1850(data: bytes) -> int:
+  # CRC-8 SAE J1850: poly 0x1D, init 0xFF, final XOR 0xFF. Written out here on purpose, independent of the packer.
+  crc = 0xFF
+  for b in data:
+    crc ^= b
+    for _ in range(8):
+      crc = ((crc << 1) ^ 0x1D) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+  return crc ^ 0xFF
+
+
+# Real steering-wheel button frames (0x23A, bus 0) from the 2020 Ram 2500 logs: idle, ACC_OnOff, ACC_Decel, ACC_Accel.
+REAL_FRAMES = {
+  "idle": ["009055", "00a01f", "00b0d2", "00c08b"],
+  "on_off": ["8060e3", "80702e", "808051", "80909c"],
+  "decel": ["08f09b", "0800e4", "081029", "082063"],
+  "accel": ["044080", "04504d", "046007", "0470ca"],
+}
+BTN_SIGNALS = ("ACC_Cancel", "ACC_Distance_Dec", "ACC_Accel", "ACC_Decel", "ACC_Resume", "Cruise_OnOff", "ACC_OnOff", "ACC_Distance_Inc")
+SET_MASK = 0x1C  # ACC_Accel | ACC_Decel | ACC_Resume in byte 0
+
+
+def _fingerprint_hd_buttons_0x23a():
+  fingerprint = gen_empty_fingerprint()
+  fingerprint[0][0x23A] = 8
+  return fingerprint
+
+
+class TestChryslerCruiseButtonMirror(unittest.TestCase):
+  """Ram HD long: the panda does not forward the wheel buttons to the stock ACC module, so openpilot
+  sends a copy of every real frame, with SET cleared and the real counter."""
+
+  def setUp(self):
+    self.packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+
+  def _real(self, byte0, byte1, counter):
+    """Signal values of a real frame, as the CarState parser reports them."""
+    parser = CANParser("chrysler_ram_hd_generated", [("CRUISE_BUTTONS", 50)], 0)
+    values = {sig: (byte0 >> bit) & 1 for sig, bit in zip(BTN_SIGNALS[:7], (0, 1, 2, 3, 4, 6, 7), strict=True)}
+    values["ACC_Distance_Inc"] = byte1 & 1
+    values["ACC_Buttons_Spare_5"] = (byte0 >> 5) & 1
+    values["ACC_Buttons_Spare_9"] = (byte1 >> 1) & 7
+    values["COUNTER"] = counter
+    # two frames: the parser drops the first one when its counter is not the expected one
+    parser.update([(0, [self.packer.make_can_msg("CRUISE_BUTTONS", 0, {**values, "COUNTER": (counter - 1) % 16}),
+                        self.packer.make_can_msg("CRUISE_BUTTONS", 0, values)])])
+    return {sig: parser.vl["CRUISE_BUTTONS"][sig] for sig in chryslercan.CRUISE_BUTTON_SIGNALS}
+
+  def _mirror(self, byte0, byte1, counter, cancel=False):
+    real = self._real(byte0, byte1, counter)
+    addr, dat, bus = chryslercan.create_cruise_buttons_mirror(self.packer, "CRUISE_BUTTONS", 2, real, cancel)
+    self.assertEqual((addr, bus, len(dat)), (0x23A, 2, 3))
+    return dat
+
+  def test_dbc_signals_cover_every_bit_but_the_checksum(self):
+    # byte 0 is fully named, byte 1 low nibble and the counter nibble, byte 2 is the checksum
+    parser = CANParser("chrysler_ram_hd_generated", [("CRUISE_BUTTONS", 50)], 0)
+    self.assertEqual(set(parser.vl["CRUISE_BUTTONS"]), set(chryslercan.CRUISE_BUTTON_SIGNALS) | {"CHECKSUM"})
+
+  def test_mask_clears_set_bits_for_every_byte0_value(self):
+    for byte0 in range(256):
+      for byte1_low in (0, 1, 2, 7, 0xF):
+        with self.subTest(byte0=byte0, byte1_low=byte1_low):
+          dat = self._mirror(byte0, byte1_low, counter=5)
+          self.assertEqual(dat[0], byte0 & ~SET_MASK & 0xFF)
+          self.assertEqual(dat[1] & 0x0F, byte1_low)
+          self.assertEqual(dat[1] >> 4, 5)
+          self.assertEqual(dat[2], _crc8_j1850(dat[:2]))
+
+  def test_cancel_is_added_and_everything_else_kept(self):
+    for byte0 in range(256):
+      dat = self._mirror(byte0, 1, counter=9, cancel=True)
+      self.assertEqual(dat[0], (byte0 & ~SET_MASK & 0xFF) | 0x01)
+      self.assertEqual(dat[1], 0x91)
+      self.assertEqual(dat[2], _crc8_j1850(dat[:2]))
+
+  def test_real_log_frames(self):
+    for name, frames in REAL_FRAMES.items():
+      for hexdat in frames:
+        real = bytes.fromhex(hexdat)
+        self.assertEqual(real[2], _crc8_j1850(real[:2]), (name, hexdat))  # the log frames carry this checksum
+        dat = self._mirror(real[0], real[1] & 0x0F, real[1] >> 4)
+        with self.subTest(name=name, real=hexdat):
+          if name in ("idle", "on_off"):
+            # nothing to clear: the copy is the real frame, bit for bit
+            self.assertEqual(dat, real)
+          else:
+            # accel/decel: SET cleared, same counter, new checksum
+            self.assertEqual(dat[0], 0)
+            self.assertEqual(dat[1], real[1])
+            self.assertEqual(dat[2], _crc8_j1850(bytes([0, real[1]])))
+
+  def test_counter_follows_the_real_frame_exactly(self):
+    for counter in range(16):
+      dat = self._mirror(0x80, 0, counter)
+      self.assertEqual(dat[1] >> 4, counter)
+
+  def _hd_long(self, fingerprint=None):
+    fingerprint = fingerprint or _fingerprint_hd_buttons_0x23a()
+    CP = CarInterface.get_params(CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release=False, docs=False)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    return CI
+
+  def _real_frame(self, byte0, counter, byte1_low=0):
+    values = {sig: (byte0 >> bit) & 1 for sig, bit in zip(BTN_SIGNALS[:7], (0, 1, 2, 3, 4, 6, 7), strict=True)}
+    values["ACC_Distance_Inc"] = byte1_low & 1
+    values["ACC_Buttons_Spare_9"] = (byte1_low >> 1) & 7
+    values["COUNTER"] = counter
+    return self.packer.make_can_msg("CRUISE_BUTTONS", 0, values)
+
+  def _cycle(self, CI, frames, CC=None):
+    """One controller cycle: the real frames of this cycle arrive, then the controller runs. Returns the 0x23A sends."""
+    CI.update([(0, frames)] if frames else [])
+    _, sends = CI.apply((CC or structs.CarControl()).as_reader(), structs.CarControlSP(), 0)
+    return [msg for msg in sends if msg[0] == 0x23A]
+
+  def test_one_copy_per_real_frame_with_the_real_counter(self):
+    CI = self._hd_long()
+    counter = 0
+    for cycle in range(60):
+      real = []
+      if cycle % 2 == 0:  # 50 Hz real frames on a 100 Hz control loop
+        counter = (counter + 1) % 16
+        real = [self._real_frame(0x80 if counter == 3 else 0, counter)]
+      out = self._cycle(CI, real)
+      if not real:
+        self.assertEqual(out, [])
+        continue
+      self.assertEqual(len(out), 1, cycle)
+      addr, dat, bus = out[0]
+      self.assertEqual(bus, 2)
+      self.assertEqual(dat[1] >> 4, counter)
+      self.assertEqual(dat[0], 0x80 if counter == 3 else 0)
+      self.assertEqual(dat[2], _crc8_j1850(dat[:2]))
+
+  def test_two_real_frames_in_one_cycle_give_two_copies_in_order(self):
+    CI = self._hd_long()
+    self._cycle(CI, [self._real_frame(0, 1)])
+    out = self._cycle(CI, [self._real_frame(0, 2), self._real_frame(0x80, 3)])
+    self.assertEqual([(d[0], d[1] >> 4) for _, d, _ in out], [(0, 2), (0x80, 3)])
+
+  def test_set_buttons_never_reach_the_stock_module(self):
+    CI = self._hd_long()
+    counter = 0
+    for byte0 in (0x04, 0x08, 0x10, 0x0C, 0x14, 0x1C, 0x84, 0x48, 0x15):
+      counter = (counter + 1) % 16
+      out = self._cycle(CI, [self._real_frame(byte0, counter)])
+      for _, dat, _ in out:
+        self.assertEqual(dat[0] & SET_MASK, 0, hex(byte0))
+        self.assertEqual(dat[0], byte0 & ~SET_MASK & 0xFF)
+
+  def test_cancel_onoff_and_distance_pass_through(self):
+    CI = self._hd_long()
+    counter = 0
+    cases = {0x01: (0x01, 0), 0x80: (0x80, 0), 0x40: (0x40, 0), 0x02: (0x02, 0), 0x00: (0x00, 1), 0xC1: (0xC1, 1)}
+    for byte0, (want0, byte1_low) in cases.items():
+      counter = (counter + 1) % 16
+      out = self._cycle(CI, [self._real_frame(byte0, counter, byte1_low)])
+      self.assertEqual(len(out), 1)
+      self.assertEqual(out[0][1][0], want0)
+      self.assertEqual(out[0][1][1] & 0x0F, byte1_low)
+
+  def test_stock_cancel_goes_through_the_same_frame(self):
+    CI = self._hd_long()
+    CI.CS.stock_acc_active = True
+    counter = 0
+    for cycle in range(40):
+      real = []
+      if cycle % 2 == 0:
+        counter = (counter + 1) % 16
+        real = [self._real_frame(0, counter)]
+      CI.update([(0, real)] if real else [])
+      CI.CS.stock_acc_active = True
+      _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+      out = [msg for msg in sends if msg[0] == 0x23A]
+      if not real:
+        self.assertEqual(out, [])  # never a second, standalone frame between the real ones
+        continue
+      self.assertEqual(len(out), 1)
+      self.assertEqual(out[0][1][0], 0x01)
+      self.assertEqual(out[0][1][1] >> 4, counter)
+    # and it stops with the stock ACC
+    CI.CS.stock_acc_active = False
+    counter = (counter + 1) % 16
+    CI.update([(0, [self._real_frame(0, counter)])])
+    CI.CS.stock_acc_active = False
+    _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+    out = [msg for msg in sends if msg[0] == 0x23A]
+    self.assertEqual(out[0][1][0], 0x00)
+
+  def test_cancel_request_from_openpilot_goes_through_the_same_frame(self):
+    CI = self._hd_long()
+    self._cycle(CI, [self._real_frame(0, 1)])
+    CC = structs.CarControl()
+    CC.cruiseControl.cancel = True
+    out = self._cycle(CI, [self._real_frame(0, 2)], CC)
+    self.assertEqual(len(out), 1)
+    self.assertEqual(out[0][1][0], 0x01)
+    self.assertEqual(out[0][1][1] >> 4, 2)
+
+  def test_alt_buttons_address(self):
+    # An empty fingerprint selects the alt buttons message (0x23B).
+    CI = self._hd_long(gen_empty_fingerprint())
+    self.assertEqual(CI.CS.cruise_btns, "CRUISE_BUTTONS_ALT")
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    frame = lambda c, b: packer.make_can_msg("CRUISE_BUTTONS_ALT", 0, {"ACC_Accel": b, "COUNTER": c})  # noqa: E731
+    CI.update([(0, [frame(1, 0)])])
+    CI.update([(0, [frame(2, 1)])])
+    _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+    out = [msg for msg in sends if msg[0] == 0x23B]
+    self.assertEqual(len(out), 1)
+    self.assertEqual((out[0][2], out[0][1][0], out[0][1][1] >> 4), (2, 0, 2))
+
+  def test_nothing_sent_without_real_frames(self):
+    CI = self._hd_long()
+    for _ in range(50):
+      self.assertEqual(self._cycle(CI, []), [])
+
+  def test_other_configurations_are_unchanged(self):
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    # Ram HD with stock longitudinal: no copies, no cancel, nothing sent for the buttons at all.
+    CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    for counter in range(1, 20):
+      CI.update([(0, [packer.make_can_msg(CI.CS.cruise_btns, 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
+      _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+      self.assertFalse(any(msg[0] in (0x23A, 0x23B) for msg in sends))
+    # Ram 1500 and Pacifica keep their own paths.
+    for candidate in (CAR.RAM_1500_5TH_GEN, CAR.CHRYSLER_PACIFICA_2018):
+      CP, CP_SP = _params(candidate, alpha_long=True)
+      CI = CarInterface(CP, CP_SP)
+      CI.update([])
+      p = CANPacker(DBC[candidate][Bus.pt])
+      for counter in range(1, 20):
+        CI.update([(0, [p.make_can_msg("CRUISE_BUTTONS", 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
+        _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+        self.assertFalse(any(msg[2] == 2 and len(msg[1]) == 3 and msg[1][0] == 0 for msg in sends), candidate)
