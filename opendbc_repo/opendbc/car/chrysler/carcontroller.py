@@ -48,6 +48,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.torque_last = None
     # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL (-0.7), left at BRAKE_EXIT_ACCEL (-0.3).
     self.brake_mode = False
+    # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
+    self.stop_hold = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, CC, CC_SP, CS)
@@ -156,9 +158,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
   def _long_control_messages(self, CC, CS):
     p = CarControllerParams
     gas_override = CS.out.gasPressed and CC.enabled and not CS.out.brakePressed
-    # No stock ACC stop was observed. Below ~3.6 kph, drop the command instead of
-    # creeping or holding with the untested standstill bits.
-    handback = CS.out.vEgo < p.LOW_SPEED_HANDBACK
+    # No low-speed handback: the friction brake request stays active down to and at standstill.
+    # ACC_STANDSTILL and ACC_GO are never sent (create_das_3 always packs them as 0).
     ramp = False
     if gas_override:
       # ACC stays engaged. The request parks near -90 Nm and the max / fuel-shutoff
@@ -174,7 +175,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # The ECM follows the pedal, not this number, so there is nothing to ramp from.
       self.torque_last = None
       self.brake_mode = False
-    elif (not CC.longActive) or CS.out.brakePressed or handback:
+      self.stop_hold = False
+    elif (not CC.longActive) or CS.out.brakePressed:
       self.accel = 0.0
       active = False
       braking = False
@@ -185,10 +187,25 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       gr_max = 0
       self.torque_last = None
       self.brake_mode = False
+      self.stop_hold = False
     else:
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
-      if stopping:
+      v_ego = CS.out.vEgo
+      # Stop hold: latched once LongControl is stopping and the truck is (nearly) stopped. It is kept
+      # until the planner asks to drive off (not stopping and accel >= STOP_HOLD_RELEASE_ACCEL), or
+      # the truck is rolling above STOP_HOLD_EXIT_SPEED, then the normal brake logic takes over.
+      if self.stop_hold:
+        if v_ego > p.STOP_HOLD_EXIT_SPEED or (not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL):
+          self.stop_hold = False
+      elif stopping and v_ego < p.STOP_HOLD_ENTER_SPEED:
+        self.stop_hold = True
+      if self.stop_hold:
+        # Ramp the decel in toward the hold value (never above the old stopping brake, never positive).
+        prev = self.accel if self.brake_mode else min(accel, p.STOPPING_BRAKE_ACCEL)
+        accel = max(p.STOP_HOLD_DECEL, min(prev, p.STOPPING_BRAKE_ACCEL) - p.STOP_HOLD_JERK * DT_CTRL)
+        braking = True
+      elif stopping:
         accel = min(accel, p.STOPPING_BRAKE_ACCEL)
         braking = True
       elif self.brake_mode:

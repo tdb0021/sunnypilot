@@ -75,7 +75,8 @@ def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fu
   # ENGINE_TORQUE_REQUEST is absolute Nm. It is negative while coasting and while braking.
   # ACC_DECEL uses 3.9943 m/s^2 (raw 4093) as the no-brake value.
   # torque_max and fuel_shutoff follow ACC_ACTIVE while we are commanding, and both drop
-  # on a gas override (ACC stays active, the request sits near -90 Nm). Stop/go stays 0.
+  # on a gas override (ACC stays active, the request sits near -90 Nm). ACC_STANDSTILL and ACC_GO are
+  # always 0 (the panda rejects both): a stop is held with the friction brake request alone.
   # ACC_AVAILABLE tracks cruise main. The ECM ignores torque and decel when it is 0.
   if torque_max is None:
     torque_max = bool(acc_active)
@@ -84,6 +85,8 @@ def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fu
   values = {
     "ACC_ACTIVE": 1 if acc_active else 0,
     "ACC_AVAILABLE": 1 if acc_available else 0,
+    "ACC_STANDSTILL": 0,
+    "ACC_GO": 0,
     "ENGINE_TORQUE_REQUEST": torque,
     "ENGINE_TORQUE_REQUEST_MAX": 1 if torque_max else 0,
     "ACC_DECEL": decel,

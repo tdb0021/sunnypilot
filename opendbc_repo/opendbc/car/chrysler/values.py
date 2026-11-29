@@ -134,9 +134,26 @@ class CarControllerParams:
   STOPPING_BRAKE_ACCEL = -0.25  # m/s^2
   # Below this decel, also send the GR_MAX_REQ=4 stock used at the bottom of the hard stop.
   HARD_BRAKE_DECEL = -2.0
-  # Stock ACC was never engaged below 3.6 kph, and standstill/go were never set.
-  # Below this speed the controller drops ACC instead of creeping or holding.
-  LOW_SPEED_HANDBACK = 1.0  # m/s
+  # Full stop and hold (openpilot-long path only). No low-speed handback: the friction brake request
+  # (DAS_3 ACC_DECEL_REQ + ACC_DECEL) stays on down to and at standstill. The stock standstill bits
+  # (DAS_3 ACC_STANDSTILL bit 5, ACC_GO bit 6) are never sent: the panda rejects them and stock ACC
+  # was never logged stopping, so the brake request alone does the holding.
+  # Hold request once the truck is stopped. -1.2 m/s^2 is about 0.12 g: it holds a loaded 2500 on
+  # about a 12% grade by itself, is well inside the panda's -3.5..0 range, and is firm enough to
+  # beat idle creep. LongControl's own stopping ramp would go on to
+  # CarParams.stopAccel (-2.0), which only adds pressure at 0 km/h, so the hold is pinned here.
+  STOP_HOLD_DECEL = -1.2  # m/s^2
+  # Enter the hold (while LongControl is in the stopping state) below this speed. ESP wheel speed
+  # reads exactly 0 at standstill, so 0.25 m/s (0.9 kph) is just the last roll of the stop.
+  STOP_HOLD_ENTER_SPEED = 0.25  # m/s
+  # If the truck is rolling faster than this the hold is dropped and the normal brake logic
+  # (enter -0.7, exit -0.3) takes over with the planner's request.
+  STOP_HOLD_EXIT_SPEED = 1.0  # m/s
+  # Release the hold when LongControl is no longer stopping and asks for at least this accel
+  # (driving off needs no resume press). Torque then restarts from base(0) and rises 5 Nm per frame.
+  STOP_HOLD_RELEASE_ACCEL = 0.1  # m/s^2
+  # The hold decel is ramped in no faster than this so the last metre of the stop is not a lurch.
+  STOP_HOLD_JERK = 1.5  # m/s^3
 
   # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
   # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes

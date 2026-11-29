@@ -360,15 +360,12 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CI.CS.out.gasPressed = False
     self.assertEqual(self._torques(CI, CC, 2), [200.0])
 
-    # Brake pedal and the low-speed handback also clear it.
+    # Brake pedal also clears it.
     self._torques(CI, CC, 20)
     CI.CS.out.brakePressed = True
     self._torques(CI, CC, 4)
     self.assertIsNone(CI.CC.torque_last)
     CI.CS.out.brakePressed = False
-    CI.CS.out.vEgo = 0.5
-    self._torques(CI, CC, 4)
-    self.assertIsNone(CI.CC.torque_last)
 
   def test_low_requests_are_not_delayed_by_the_ramp(self):
     # A request at or below the hold torque is sent as is, also on a fresh engage.
@@ -487,9 +484,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
       for f in self._brake_frames(CI, CC, 4):
         self.assertTrue(f[0] == 0 or f[1] <= 0.0)
 
-  def test_brake_mode_resets_on_disengage_override_brake_pedal_and_handback(self):
-    p = CarControllerParams
-
+  def test_brake_mode_resets_on_disengage_override_and_brake_pedal(self):
     def brake_then(change):
       CI, CC = self._long_ci()
       CC.actuators.accel = -1.0
@@ -511,7 +506,176 @@ class TestChryslerLongitudinal(unittest.TestCase):
     brake_then(lambda CI, CC: setattr(CC, "longActive", False))
     brake_then(lambda CI, CC: setattr(CI.CS.out, "gasPressed", True))
     brake_then(lambda CI, CC: setattr(CI.CS.out, "brakePressed", True))
-    brake_then(lambda CI, CC: setattr(CI.CS.out, "vEgo", p.LOW_SPEED_HANDBACK - 0.1))
+
+  def _raw_das3(self, CI, CC, n_apply):
+    """Run n_apply controller frames and return the raw 8-byte DAS_3 payload of each frame sent."""
+    out = []
+    for _ in range(n_apply):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      out.extend(bytes(dat) for addr, dat, _bus in sends if addr == 0x1F4)
+    return out
+
+  def _stop_ci(self, vego=3.0):
+    CI, CC = self._long_ci(vego)
+    CC.actuators.longControlState = LongCtrlState.stopping
+    CC.actuators.accel = -0.5
+    return CI, CC
+
+  def test_no_standstill_or_go_bit_is_ever_sent(self):
+    # DAS_3 ACC_STANDSTILL (bit 5) and ACC_GO (bit 6) live in byte 0. The panda rejects both.
+    CI, CC = self._stop_ci(3.0)
+    frames = []
+    for v in (3.0, 1.5, 0.8, 0.3, 0.1, 0.0):
+      CI.CS.out.vEgo = v
+      CI.CS.out.standstill = bool(v == 0.0)
+      frames += self._raw_das3(CI, CC, 40)
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = 0.8
+    frames += self._raw_das3(CI, CC, 200)
+    CC.actuators.accel = -2.5
+    frames += self._raw_das3(CI, CC, 40)
+    self.assertGreater(len(frames), 200)
+    self.assertTrue(all((f[0] & 0x60) == 0 for f in frames))
+
+  def test_brakes_held_through_zero_with_no_handback(self):
+    p = CarControllerParams
+    CI, CC = self._stop_ci(2.0)
+    # A stopping approach from 2 m/s down to a stop: DECEL_REQ stays 1, ACC stays active, decel never
+    # positive, torque stays at the brake torque the whole way and at standstill.
+    for v in np.linspace(2.0, 0.0, 41):
+      CI.CS.out.vEgo = float(v)
+      CI.CS.out.standstill = bool(v == 0.0)
+      seq = self._brake_frames(CI, CC, 4)
+      self.assertEqual({f[0] for f in seq}, {1}, v)
+      self.assertTrue(all(f[1] <= 0.0 and f[2] == p.BRAKE_TORQUE for f in seq), v)
+      self.assertEqual(self._das3(CI, CC)["ACC_ACTIVE"], 1)
+    # Many seconds at standstill: still braking, still active.
+    for _ in range(20):
+      seq = self._brake_frames(CI, CC, 100)
+      self.assertEqual({f[0] for f in seq}, {1})
+    sig = self._das3(CI, CC)
+    self.assertEqual(sig["ACC_ACTIVE"], 1)
+    self.assertEqual(sig["ACC_DECEL_REQ"], 1)
+    self.assertEqual(sig["ACC_STANDSTILL"], 0)
+    self.assertEqual(sig["ACC_GO"], 0)
+
+  def test_stop_hold_decel_is_firm_and_ramped_in(self):
+    p = CarControllerParams
+    self.assertTrue(-1.5 <= p.STOP_HOLD_DECEL <= -1.0)
+    self.assertGreaterEqual(p.STOP_HOLD_DECEL, p.ACCEL_MIN)
+    CI, CC = self._stop_ci(0.0)
+    CI.CS.out.standstill = True
+    seq = self._brake_frames(CI, CC, 120)
+    decels = [f[1] for f in seq]
+    # Starts at the planner request (-0.5), grows at STOP_HOLD_JERK, then sits on the hold decel.
+    self.assertAlmostEqual(decels[0], -0.5 - p.STOP_HOLD_JERK * 0.01, delta=0.01)
+    self.assertTrue(all(b <= a + 0.005 for a, b in zip(decels, decels[1:], strict=False)))
+    self.assertTrue(all(abs(b - a) <= p.STOP_HOLD_JERK * 0.02 + 0.01 for a, b in zip(decels, decels[1:], strict=False)))
+    self.assertAlmostEqual(decels[-1], p.STOP_HOLD_DECEL, delta=0.005)
+    # A deeper planner stopAccel (-2.0) does not make the hold harder.
+    CC.actuators.accel = -2.0
+    self.assertAlmostEqual(self._brake_frames(CI, CC, 20)[-1][1], p.STOP_HOLD_DECEL, delta=0.005)
+    # Panda limits: -3.5 <= decel <= 0, torque <= 0 with the brake request.
+    self.assertGreaterEqual(p.STOP_HOLD_DECEL, -3.5)
+    self.assertLessEqual(p.BRAKE_TORQUE, 0.0)
+    self.assertGreaterEqual(p.BRAKE_TORQUE, p.MIN_TORQUE)
+
+  def test_hold_releases_when_planner_asks_to_drive_off(self):
+    p = CarControllerParams
+    CI, CC = self._stop_ci(0.0)
+    CI.CS.out.standstill = True
+    self._brake_frames(CI, CC, 120)
+    self.assertTrue(CI.CC.stop_hold)
+    # LongControl leaves stopping but the request is still not a go: the hold stays on.
+    CC.actuators.longControlState = LongCtrlState.pid
+    for a in (-0.5, -0.1, 0.0, 0.09):
+      CC.actuators.accel = a
+      seq = self._brake_frames(CI, CC, 6)
+      self.assertEqual({f[0] for f in seq}, {1}, a)
+      self.assertAlmostEqual(seq[-1][1], p.STOP_HOLD_DECEL, delta=0.005)
+    # A start request: brake request released at once, torque restarts at base(0) + one step, no resume press.
+    CC.actuators.accel = 0.3
+    seq = self._brake_frames(CI, CC, 8)
+    self.assertEqual({f[0] for f in seq}, {0})
+    self.assertFalse(CI.CC.stop_hold)
+    self.assertFalse(CI.CC.brake_mode)
+    base0 = torque_base(0.0)
+    self.assertEqual([f[2] for f in seq][:3], [base0 + 5.0, base0 + 10.0, base0 + 15.0])
+    self.assertAlmostEqual(seq[0][1], p.INACTIVE_DECEL, delta=0.01)
+    # No resume cruise button is queued by the controller for this.
+    _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+    self.assertFalse(any(m[0] == 0x23B for m in sends))
+
+  def test_hold_does_not_release_while_still_stopping(self):
+    CI, CC = self._stop_ci(0.0)
+    CI.CS.out.standstill = True
+    CC.actuators.accel = 0.5  # a stray positive request in the stopping state must not release the brake
+    seq = self._brake_frames(CI, CC, 60)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertTrue(CI.CC.stop_hold)
+
+  def test_hold_dropped_when_rolling_and_normal_brake_logic_resumes(self):
+    p = CarControllerParams
+    CI, CC = self._stop_ci(0.0)
+    CI.CS.out.standstill = True
+    self._brake_frames(CI, CC, 120)
+    self.assertTrue(CI.CC.stop_hold)
+    CI.CS.out.standstill = False
+    CI.CS.out.vEgo = p.STOP_HOLD_EXIT_SPEED + 0.5
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = -0.5
+    seq = self._brake_frames(CI, CC, 4)
+    self.assertFalse(CI.CC.stop_hold)
+    # Still in brake mode by hysteresis (-0.5 is inside the -0.7/-0.3 band), at the planner's request.
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertAlmostEqual(seq[-1][1], -0.5, delta=0.005)
+
+  def test_hold_enters_only_when_stopping_and_stopped(self):
+    p = CarControllerParams
+    # Stopped but LongControl pid (e.g. a planner request to creep): no latch, normal logic.
+    CI, CC = self._long_ci(0.0)
+    CI.CS.out.standstill = True
+    CC.actuators.accel = 0.2
+    self._brake_frames(CI, CC, 6)
+    self.assertFalse(CI.CC.stop_hold)
+    # Stopping but still moving: stopping brake only, no hold.
+    CI, CC = self._stop_ci(p.STOP_HOLD_ENTER_SPEED + 0.2)
+    seq = self._brake_frames(CI, CC, 40)
+    self.assertFalse(CI.CC.stop_hold)
+    self.assertAlmostEqual(seq[-1][1], -0.5, delta=0.005)
+
+  def test_hold_clears_on_disengage_gas_override_and_brake_pedal(self):
+    p = CarControllerParams
+
+    def held(change):
+      CI, CC = self._stop_ci(0.0)
+      CI.CS.out.standstill = True
+      self._brake_frames(CI, CC, 120)
+      self.assertTrue(CI.CC.stop_hold)
+      change(CI, CC)
+      self._brake_frames(CI, CC, 4)
+      self.assertFalse(CI.CC.stop_hold)
+      self.assertFalse(CI.CC.brake_mode)
+      return CI, CC
+
+    CI, CC = held(lambda CI, CC: setattr(CC, "longActive", False))
+    sig = self._das3(CI, CC)
+    self.assertEqual((sig["ACC_ACTIVE"], sig["ACC_DECEL_REQ"], sig["ENGINE_TORQUE_REQUEST"]), (0, 0, 0))
+    self.assertAlmostEqual(sig["ACC_DECEL"], p.INACTIVE_DECEL, places=3)
+    CI, CC = held(lambda CI, CC: setattr(CI.CS.out, "brakePressed", True))
+    sig = self._das3(CI, CC)
+    self.assertEqual((sig["ACC_ACTIVE"], sig["ACC_DECEL_REQ"]), (0, 0))
+    CI, CC = held(lambda CI, CC: setattr(CI.CS.out, "gasPressed", True))
+    sig = self._das3(CI, CC)
+    self.assertEqual((sig["ACC_ACTIVE"], sig["ACC_DECEL_REQ"], sig["ENGINE_TORQUE_REQUEST"]), (1, 0, p.GAS_OVERRIDE_TORQUE))
+    # After a disengage, a fresh engage does not come back braking.
+    CI, CC = held(lambda CI, CC: setattr(CC, "longActive", False))
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = 0.2
+    CI.CS.out.standstill = False
+    CI.CS.out.vEgo = 10.0
+    self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 6)}, {0})
 
   def test_acc_available_follows_cruise_main(self):
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
@@ -606,7 +770,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertEqual(sig["GR_MAX_REQ"], 0)
     self.assertAlmostEqual(sig["ACC_DECEL"], CarControllerParams.INACTIVE_DECEL, places=3)
 
-  def test_brake_pedal_and_low_speed_handback(self):
+  def test_brake_pedal_drops_acc_and_low_speed_is_not_handed_back(self):
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
     CI = CarInterface(CP, CP_SP)
     CI.update([])
@@ -621,13 +785,13 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertEqual(sig["ACC_ACTIVE"], 0)
     self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], 0)
 
+    # Below the old 1 m/s handback speed ACC stays active and keeps commanding.
     CI.CS.out.brakePressed = False
     CI.CS.out.vEgo = 0.5
+    CC.actuators.longControlState = LongCtrlState.pid
     sig = self._das3(CI, CC)
-    self.assertEqual(sig["ACC_ACTIVE"], 0)
-    self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], 0)
-    self.assertEqual(sig["ACC_DECEL_REQ"], 0)
-    self.assertAlmostEqual(sig["ACC_DECEL"], CarControllerParams.INACTIVE_DECEL, places=3)
+    self.assertEqual(sig["ACC_ACTIVE"], 1)
+    self.assertEqual(sig["ENGINE_TORQUE_REQUEST_MAX"], 1)
 
   def test_das5_matches_stock_idle(self):
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
