@@ -141,6 +141,31 @@ def create_cruise_buttons(packer, cruise_msg, frame, bus, cancel=False, resume=F
   return packer.make_can_msg(cruise_msg, bus, values)
 
 
+# Every signal of the wheel-button message except CHECKSUM, which the packer recomputes. The two
+# spare signals are the bits no button is known to use, so the copy keeps them as they were.
+CRUISE_BUTTON_SIGNALS = ("ACC_Cancel", "ACC_Distance_Dec", "ACC_Accel", "ACC_Decel", "ACC_Resume", "Cruise_OnOff",
+                         "ACC_OnOff", "ACC_Distance_Inc", "ACC_Buttons_Spare_5", "ACC_Buttons_Spare_9", "COUNTER")
+# The buttons that engage stock ACC. They never reach the stock ACC module in the copy.
+CRUISE_BUTTON_SET_SIGNALS = ("ACC_Accel", "ACC_Decel", "ACC_Resume")
+
+
+def create_cruise_buttons_mirror(packer, cruise_msg, bus, real, cancel=False):
+  """Copy of a real wheel-button frame for the stock ACC module, with SET cleared (Ram HD long).
+
+  The panda does not forward the wheel buttons to the stock module in this mode. `real` holds the
+  signal values of one real frame, as parsed (CRUISE_BUTTON_SIGNALS). The copy keeps the real
+  COUNTER, so the stock module sees the same counter sequence as the wheel module sends, and the
+  checksum is computed over the copied bytes. ACC_Accel, ACC_Decel and ACC_Resume are cleared;
+  ACC_Cancel is set when `cancel` is true (or already was). Every other bit is copied as is.
+  """
+  values = {sig: real[sig] for sig in CRUISE_BUTTON_SIGNALS}
+  for sig in CRUISE_BUTTON_SET_SIGNALS:
+    values[sig] = 0
+  if cancel:
+    values["ACC_Cancel"] = 1
+  return packer.make_can_msg(cruise_msg, bus, values)
+
+
 def chrysler_checksum(address: int, sig, d: bytearray) -> int:
   # standard CRC-8 SAE J1850 (poly 0x1D, init 0xFF, final XOR 0xFF)
   crc = 0xFF

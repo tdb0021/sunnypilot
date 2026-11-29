@@ -336,7 +336,13 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     const bool is_accel = msg->data[0] == 0x04U;
     const bool is_decel = msg->data[0] == 0x08U;
     const bool is_resume = msg->data[0] == 0x10U;
-    const bool allowed = is_cancel || ((is_resume || is_accel || is_decel) && controls_allowed);
+    // Ram HD long: the wheel buttons are not forwarded to the DASM (see the fwd block in the TX list),
+    // so openpilot re-sends every real frame with accel/decel/resume cleared. Any such frame cannot
+    // engage stock ACC (cancel, on/off, distance and idle frames pass). Frames with a SET bit set
+    // follow the rules above.
+    const bool set_cleared = chrysler_longitudinal && (chrysler_platform == CHRYSLER_RAM_HD) &&
+                             ((msg->data[0] & CHRYSLER_BTN_ENABLE) == 0U);
+    const bool allowed = is_cancel || set_cleared || ((is_resume || is_accel || is_decel) && controls_allowed);
     if (!allowed) {
       tx = false;
     }
@@ -493,9 +499,12 @@ static safety_config chrysler_init(uint16_t param) {
       {CHRYSLER_RAM_HD_CRUISE_BUTTONS_ALT, 2, 3, .check_relay = false},
     };
 
+    // Long: the wheel buttons (bus 0) are not forwarded to the DASM on bus 2. check_relay blocks the
+    // forward and flags a relay malfunction if the message ever shows up on bus 2. openpilot re-sends
+    // them with the SET bits cleared.
     static const CanMsg CHRYSLER_RAM_HD_LONG_TX_MSGS[] = {
       CHRYSLER_RAM_HD_COMMON_TX_MSGS
-      {CHRYSLER_RAM_HD_CRUISE_BUTTONS, 2, 3, .check_relay = false},
+      {CHRYSLER_RAM_HD_CRUISE_BUTTONS, 2, 3, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_3, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_4, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_5, 0, 8, .check_relay = true},
@@ -503,7 +512,7 @@ static safety_config chrysler_init(uint16_t param) {
 
     static const CanMsg CHRYSLER_RAM_HD_ALT_BUTTONS_LONG_TX_MSGS[] = {
       CHRYSLER_RAM_HD_COMMON_TX_MSGS
-      {CHRYSLER_RAM_HD_CRUISE_BUTTONS_ALT, 2, 3, .check_relay = false},
+      {CHRYSLER_RAM_HD_CRUISE_BUTTONS_ALT, 2, 3, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_3, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_4, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_5, 0, 8, .check_relay = true},

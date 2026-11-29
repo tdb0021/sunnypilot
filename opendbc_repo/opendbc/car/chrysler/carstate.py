@@ -1,5 +1,6 @@
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
+from opendbc.car.chrysler.chryslercan import CRUISE_BUTTON_SIGNALS
 from opendbc.car.chrysler.values import CUSW_CARS, DBC, STEER_THRESHOLD, RAM_CARS, ChryslerFlags
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
@@ -28,6 +29,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.shifter_values = can_define.dv["GEAR"]["PRNDL"]
 
     self.distance_button = 0
+    # Signal values of each real wheel-button frame received this cycle, oldest first. Ram HD long
+    # re-sends them to the stock ACC module (the panda does not forward them there).
+    self.cruise_button_frames = []
     self.stock_acc_active = False
     self.stock_acc_available = False
 
@@ -114,6 +118,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     self.lkas_car_model = cp_cam.vl["DAS_6"]["CAR_MODEL"]
     self.button_counter = cp.vl[self.cruise_btns]["COUNTER"]
+    btn_all = cp.vl_all[self.cruise_btns]
+    self.cruise_button_frames = [{sig: btn_all[sig][i] for sig in CRUISE_BUTTON_SIGNALS} for i in range(len(btn_all["COUNTER"]))]
 
     MadsCarState.update_mads(self, ret, can_parsers)
     CarStateExt.update(self, ret, ret_sp, can_parsers)

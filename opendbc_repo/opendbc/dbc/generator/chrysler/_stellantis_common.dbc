@@ -130,6 +130,8 @@ BO_ 571 CRUISE_BUTTONS: 3 XXX
  SG_ Cruise_OnOff : 6|1@1+ (1,0) [0|0] "" XXX
  SG_ ACC_OnOff : 7|1@1+ (1,0) [0|0] "" XXX
  SG_ ACC_Distance_Inc : 8|1@1+ (1,0) [0|0] "" XXX
+ SG_ ACC_Buttons_Spare_5 : 5|1@1+ (1,0) [0|1] "" XXX
+ SG_ ACC_Buttons_Spare_9 : 9|3@1+ (1,0) [0|7] "" XXX
  SG_ COUNTER : 15|4@0+ (1,0) [0|15] "" XXX
  SG_ CHECKSUM : 23|8@0+ (1,0) [0|255] "" XXX
 
