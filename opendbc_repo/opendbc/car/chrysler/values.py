@@ -113,11 +113,25 @@ class CarControllerParams:
   # Stock "no brake" is raw 4093, which decodes to 3.9943 m/s^2. 4.0 packs to raw 4094.
   INACTIVE_DECEL = 3.9943
 
-  # Friction brake below this. Clip 2 held a friction brake for 4.4 s down to -2.75.
-  BRAKE_ENTER_ACCEL = -0.25  # m/s^2
-  # Once in brake mode, stay there until the request is back above this. The 0.3 m/s^2 gap keeps
-  # a request that hovers around BRAKE_ENTER_ACCEL from toggling DECEL_REQ every few frames.
-  BRAKE_EXIT_ACCEL = 0.05  # m/s^2
+  # Coast zone. For a request between 0 and COAST_BRAKE_ACCEL the friction brake stays off and the
+  # engine torque falls toward COAST_TORQUE_FLOOR, so engine braking does the work. Measured closed
+  # throttle decel with no brake (routes 0e/0f/10/11, T < -30 Nm, 4.6k windows) is -0.2 to -0.4 m/s^2
+  # at every speed (median -0.33, p25 -0.41 at 27-49 mph), so a request shallower than this gets no
+  # help from friction. -0.7 is about 0.3 m/s^2 past what the engine can deliver on the flat.
+  COAST_BRAKE_ACCEL = -0.7  # m/s^2
+  # Lowest engine torque request used outside brake mode. ENGINE_TORQ_MIN from the ECM is -80..-92 Nm
+  # at 1250-1750 rpm (route 11) and stock requested down to -91 Nm without brake mode, so -60 is
+  # always followed and leaves margin above the -80 sent in brake mode. The panda accepts -120.
+  COAST_TORQUE_FLOOR = -60.0  # Nm
+  # Friction brake from this request down. Stopping (LongControlState.stopping) always brakes.
+  BRAKE_ENTER_ACCEL = COAST_BRAKE_ACCEL
+  # Once in brake mode, stay there until the request is back at or above this: COAST_BRAKE_ACCEL + 0.4.
+  # -0.3 is about the closed-throttle decel, so the brake is released as soon as the engine alone is
+  # enough. The 0.4 m/s^2 gap keeps a request hovering around the enter threshold from toggling
+  # DECEL_REQ, and the old +0.05 exit would have held a light brake through the whole coast band.
+  BRAKE_EXIT_ACCEL = -0.3  # m/s^2
+  # While stopping, the friction brake asks for at least this much decel (unchanged: -0.25).
+  STOPPING_BRAKE_ACCEL = -0.25  # m/s^2
   # Below this decel, also send the GR_MAX_REQ=4 stock used at the bottom of the hard stop.
   HARD_BRAKE_DECEL = -2.0
   # Stock ACC was never engaged below 3.6 kph, and standstill/go were never set.

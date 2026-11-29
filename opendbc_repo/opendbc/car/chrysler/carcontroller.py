@@ -46,7 +46,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.accel = 0.0
     # Last DAS_3 torque we sent while openpilot long is driving it. None when there is nothing to ramp from.
     self.torque_last = None
-    # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL, left at BRAKE_EXIT_ACCEL.
+    # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL (-0.7), left at BRAKE_EXIT_ACCEL (-0.3).
     self.brake_mode = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
@@ -139,13 +139,17 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     the current speed (torque_base), not the -80 Nm BRAKE_TORQUE actually sent, so the first frame after
     brake mode is the hold torque plus one step. After a disengage or a gas override (torque_last is
     None) the ECM was not following our number, so start from the hold torque at this speed rather than
-    the parked 0 / -90 Nm, which would sag the truck for about a second.
+    the parked 0 / -90 Nm, which would sag the truck for about a second. The limit only counts above
+    base(vEgo): a request that fell into the coast zone (below the hold torque) recovers to the hold
+    torque at once and then rises at 5 Nm per frame.
     """
     p = CarControllerParams
     if self.torque_last is None:
       torque = min(target, torque_base(v_ego))
     else:
-      torque = min(target, self.torque_last + p.TORQUE_RISE_RATE * DAS_3_DT)
+      # The limit only applies above the hold torque: coming back from the coast floor (or a lower
+      # request) jumps to base(vEgo) and rises 5 Nm per frame above that.
+      torque = min(target, max(self.torque_last, torque_base(v_ego)) + p.TORQUE_RISE_RATE * DAS_3_DT)
     self.torque_last = torque
     return torque
 
@@ -183,9 +187,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.brake_mode = False
     else:
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
-      if CC.actuators.longControlState == LongCtrlState.stopping:
-        accel = min(accel, p.BRAKE_ENTER_ACCEL)
-      if self.brake_mode:
+      stopping = CC.actuators.longControlState == LongCtrlState.stopping
+      if stopping:
+        accel = min(accel, p.STOPPING_BRAKE_ACCEL)
+        braking = True
+      elif self.brake_mode:
         braking = accel < p.BRAKE_EXIT_ACCEL
       else:
         braking = accel <= p.BRAKE_ENTER_ACCEL
@@ -204,7 +210,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.torque_last = torque_base(CS.out.vEgo)
       else:
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
-        torque = min(max(torque, p.MIN_TORQUE_CMD), p.MAX_TORQUE_CMD)
+        # Coast zone: no friction brake, the request just falls toward the coast floor.
+        torque = min(max(torque, p.COAST_TORQUE_FLOOR), p.MAX_TORQUE_CMD)
         decel = p.INACTIVE_DECEL
         gr_max = 0
         ramp = True
