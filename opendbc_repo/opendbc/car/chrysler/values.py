@@ -143,17 +143,25 @@ class CarControllerParams:
   # beat idle creep. LongControl's own stopping ramp would go on to
   # CarParams.stopAccel (-2.0), which only adds pressure at 0 km/h, so the hold is pinned here.
   STOP_HOLD_DECEL = -1.2  # m/s^2
-  # Enter the hold (while LongControl is in the stopping state) below this speed. ESP wheel speed
-  # reads exactly 0 at standstill, so 0.25 m/s (0.9 kph) is just the last roll of the stop.
-  STOP_HOLD_ENTER_SPEED = 0.25  # m/s
+  # Enter the hold (while LongControl is stopping or the friction brake is on) once the truck is
+  # actually stopped. ESP wheel speed reads exactly 0 at standstill, so 0.12 m/s is the last roll.
+  STOP_HOLD_ENTER_SPEED = 0.12  # m/s
+  # Below this speed (5 mph), once in friction brake mode, the -0.3 coast exit no longer applies and
+  # the brake is released only by a drive-off request (STOP_HOLD_RELEASE_ACCEL), driver override or
+  # disengage. Route 15 12:40:48: the exit fired at 1.1 mph, brake pressure went 410 -> 0 and the
+  # truck crept away (idle torque is about +50 Nm, the engine cannot slow it).
+  LOW_SPEED_BRAKE_SPEED = 2.24  # m/s
+  # While rolling below that speed in brake mode, ACC_DECEL is the planner's request but at least this
+  # much, so brake pressure never eases to 0 (the log showed ~410 counts at -0.3). Not the -1.2 hold.
+  LOW_SPEED_BRAKE_DECEL = -0.3  # m/s^2
   # If the truck is rolling faster than this the hold is dropped and the normal brake logic
   # (enter -0.7, exit -0.3) takes over with the planner's request.
   STOP_HOLD_EXIT_SPEED = 1.0  # m/s
   # Release the hold when LongControl is no longer stopping and asks for at least this accel
   # (driving off needs no resume press). Torque then restarts from base(0) and rises 5 Nm per frame.
   STOP_HOLD_RELEASE_ACCEL = 0.1  # m/s^2
-  # The hold decel is ramped in no faster than this so the last metre of the stop is not a lurch.
-  STOP_HOLD_JERK = 1.5  # m/s^3
+  # The hold decel ramps in no faster than this (from -0.3 to -1.2 in about 1.8 s) once stopped.
+  STOP_HOLD_JERK = 0.5  # m/s^3
 
   # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
   # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes

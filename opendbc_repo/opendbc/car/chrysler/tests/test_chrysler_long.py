@@ -565,7 +565,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertGreaterEqual(p.STOP_HOLD_DECEL, p.ACCEL_MIN)
     CI, CC = self._stop_ci(0.0)
     CI.CS.out.standstill = True
-    seq = self._brake_frames(CI, CC, 120)
+    seq = self._brake_frames(CI, CC, 300)
     decels = [f[1] for f in seq]
     # Starts at the planner request (-0.5), grows at STOP_HOLD_JERK, then sits on the hold decel.
     self.assertAlmostEqual(decels[0], -0.5 - p.STOP_HOLD_JERK * 0.01, delta=0.01)
@@ -584,7 +584,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     p = CarControllerParams
     CI, CC = self._stop_ci(0.0)
     CI.CS.out.standstill = True
-    self._brake_frames(CI, CC, 120)
+    self._brake_frames(CI, CC, 300)
     self.assertTrue(CI.CC.stop_hold)
     # LongControl leaves stopping but the request is still not a go: the hold stays on.
     CC.actuators.longControlState = LongCtrlState.pid
@@ -618,7 +618,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     p = CarControllerParams
     CI, CC = self._stop_ci(0.0)
     CI.CS.out.standstill = True
-    self._brake_frames(CI, CC, 120)
+    self._brake_frames(CI, CC, 300)
     self.assertTrue(CI.CC.stop_hold)
     CI.CS.out.standstill = False
     CI.CS.out.vEgo = p.STOP_HOLD_EXIT_SPEED + 0.5
@@ -650,7 +650,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     def held(change):
       CI, CC = self._stop_ci(0.0)
       CI.CS.out.standstill = True
-      self._brake_frames(CI, CC, 120)
+      self._brake_frames(CI, CC, 300)
       self.assertTrue(CI.CC.stop_hold)
       change(CI, CC)
       self._brake_frames(CI, CC, 4)
@@ -676,6 +676,123 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CI.CS.out.standstill = False
     CI.CS.out.vEgo = 10.0
     self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 6)}, {0})
+
+  def _cc_at(self, CI, CC, v, accel, state=LongCtrlState.pid, n=50):
+    CI.CS.out.vEgo = float(v)
+    CC.actuators.accel = float(accel)
+    CC.actuators.longControlState = state
+    return self._brake_frames(CI, CC, n)
+
+  def test_low_speed_brake_mode_has_no_coast_exit(self):
+    p = CarControllerParams
+    self.assertAlmostEqual(p.LOW_SPEED_BRAKE_SPEED, 2.24, places=2)  # 5 mph
+    CI, CC = self._long_ci(10.0)
+    CC.actuators.accel = -1.0
+    self._brake_frames(CI, CC, 10)
+    self.assertTrue(CI.CC.brake_mode)
+    # Above 5 mph the -0.3 exit still works.
+    seq = self._cc_at(CI, CC, 3.0, -0.2, n=10)
+    self.assertEqual({f[0] for f in seq}, {0})
+    # Below 5 mph, in brake mode, requests from -0.29 up to +0.09 keep the brake on, at least -0.3.
+    CI, CC = self._long_ci(10.0)
+    CC.actuators.accel = -1.0
+    self._brake_frames(CI, CC, 10)
+    for a in (-0.29, -0.25, -0.1, 0.0, 0.09):
+      seq = self._cc_at(CI, CC, 1.0, a, n=10)
+      self.assertEqual({f[0] for f in seq}, {1}, a)
+      self.assertTrue(all(f[1] <= p.LOW_SPEED_BRAKE_DECEL + 0.005 for f in seq), (a, seq))
+      self.assertTrue(all(f[2] == p.BRAKE_TORQUE for f in seq))
+    # The planner's own request passes when it is deeper than the floor, and no step up to the hold.
+    seq = self._cc_at(CI, CC, 1.0, -0.6, n=10)
+    self.assertAlmostEqual(seq[-1][1], -0.6, delta=0.005)
+    self.assertFalse(CI.CC.stop_hold)
+    # A drive-off request releases it.
+    seq = self._cc_at(CI, CC, 1.0, 0.1, n=10)
+    self.assertEqual({f[0] for f in seq}, {0})
+    # Back to coast: not in brake mode any more, so -0.2 under 5 mph is a plain request again.
+    seq = self._cc_at(CI, CC, 1.0, -0.2, n=10)
+    self.assertEqual({f[0] for f in seq}, {0})
+
+  def test_low_speed_brake_clears_on_override_and_disengage(self):
+    for change in (lambda CI, CC: setattr(CC, "longActive", False),
+                   lambda CI, CC: setattr(CI.CS.out, "gasPressed", True),
+                   lambda CI, CC: setattr(CI.CS.out, "brakePressed", True)):
+      CI, CC = self._long_ci(10.0)
+      CC.actuators.accel = -1.0
+      self._brake_frames(CI, CC, 10)
+      self._cc_at(CI, CC, 1.0, -0.4, n=10)
+      self.assertTrue(CI.CC.brake_mode)
+      change(CI, CC)
+      self._brake_frames(CI, CC, 4)
+      self.assertFalse(CI.CC.brake_mode)
+      self.assertFalse(CI.CC.stop_hold)
+
+  def test_hold_ramps_in_only_when_actually_stopped_and_slowly(self):
+    p = CarControllerParams
+    self.assertAlmostEqual(p.STOP_HOLD_JERK, 0.5)
+    CI, CC = self._long_ci(10.0)
+    CC.actuators.accel = -1.0
+    self._brake_frames(CI, CC, 10)
+    # Rolling at 0.5 m/s in brake mode: gentle -0.3, no hold.
+    seq = self._cc_at(CI, CC, 0.5, -0.25, n=100)
+    self.assertFalse(CI.CC.stop_hold)
+    self.assertTrue(all(abs(f[1] + 0.3) < 0.005 for f in seq))
+    # Stopped (vEgo < 0.12): ramp from the applied -0.3 to -1.2 at <= 0.5 m/s^3 (about 1.8 s).
+    seq = self._cc_at(CI, CC, 0.0, -0.25, n=300)
+    self.assertTrue(CI.CC.stop_hold)
+    d = [f[1] for f in seq]
+    self.assertAlmostEqual(d[0], -0.3, delta=0.01)
+    self.assertAlmostEqual(d[-1], p.STOP_HOLD_DECEL, delta=0.005)
+    step = max(abs(b - a) for a, b in zip(d, d[1:], strict=False))
+    self.assertLessEqual(step, 0.5 * 0.02 + 0.006)  # one raw ACC_DECEL step is 0.0049
+    n_ramp = next(i for i, x in enumerate(d) if x <= p.STOP_HOLD_DECEL + 0.005)
+    self.assertTrue(80 <= n_ramp <= 100, n_ramp)  # DAS_3 frames: 50 Hz, so 1.6 to 2.0 s
+    self.assertTrue(all(f[0] == 1 and f[2] == p.BRAKE_TORQUE for f in seq))
+
+  def test_stopping_request_engages_brake_mode_from_coast_under_5mph(self):
+    p = CarControllerParams
+    CI, CC = self._long_ci(1.5)
+    # Coast (no brake mode) at 3 mph, then LongControl asks to stop: friction brake on, brake mode set.
+    seq = self._cc_at(CI, CC, 1.5, -0.1, n=10)
+    self.assertEqual({f[0] for f in seq}, {0})
+    self.assertFalse(CI.CC.brake_mode)
+    seq = self._cc_at(CI, CC, 1.4, -0.1, state=LongCtrlState.stopping, n=10)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertTrue(CI.CC.brake_mode)
+    self.assertTrue(all(f[1] <= p.LOW_SPEED_BRAKE_DECEL + 0.005 for f in seq))
+    # Planner leaves stopping with a tiny request: still braking (low-speed no-exit rule).
+    seq = self._cc_at(CI, CC, 0.4, -0.05, n=10)
+    self.assertEqual({f[0] for f in seq}, {1})
+
+  def test_replay_route15_1240_stop_keeps_brake_on_to_standstill(self):
+    # (vEgo m/s, planner accel) every 0.5 s from route 15 rlog 12:40:36 to 12:40:50, then a continued
+    # stop. The old rule released the brake at 12:40:48.54 (request -0.299, 0.5 m/s) and the truck crept.
+    p = CarControllerParams
+    log = [(9.48, -1.625), (8.62, -1.63), (7.84, -1.50), (7.04, -1.399), (6.27, -1.234), (5.60, -1.061), (5.01, -0.886),
+           (4.53, -0.719), (4.14, -0.585), (3.84, -0.474), (3.52, -0.399), (3.25, -0.377), (3.02, -0.384), (2.79, -0.398),
+           (2.58, -0.432), (2.40, -0.474), (2.25, -0.503), (1.99, -0.478), (1.79, -0.455), (1.60, -0.505), (1.36, -0.476),
+           (1.17, -0.396), (1.01, -0.363), (0.86, -0.321), (0.69, -0.318), (0.52, -0.301), (0.49, -0.299), (0.47, -0.297),
+           (0.50, -0.294), (0.52, -0.293), (0.58, -0.299), (0.63, -0.307), (0.72, -0.325), (0.82, -0.346), (1.00, -0.413)]
+    CI, CC = self._long_ci(log[0][0])
+    CC.actuators.accel = log[0][1]
+    self._brake_frames(CI, CC, 10)
+    entered = False
+    for v, a in log:
+      seq = self._cc_at(CI, CC, v, a, n=50)
+      entered = entered or CI.CC.brake_mode
+      # Brake request on the whole way, ACC_DECEL never positive, never softer than -0.3 once under 5 mph.
+      self.assertEqual({f[0] for f in seq}, {1}, (v, a))
+      self.assertTrue(all(f[1] <= 0.0 for f in seq))
+      if v < p.LOW_SPEED_BRAKE_SPEED:
+        self.assertTrue(all(f[1] <= p.LOW_SPEED_BRAKE_DECEL + 0.005 for f in seq), (v, a, seq[:2]))
+    self.assertTrue(entered)
+    # And the truck keeps decelerating to a stop: request still -0.25, then stopped -> firm hold.
+    for v, a in ((0.4, -0.25), (0.2, -0.2), (0.1, -0.2), (0.0, -0.2)):
+      seq = self._cc_at(CI, CC, v, a, n=50)
+      self.assertEqual({f[0] for f in seq}, {1}, (v, a))
+    seq = self._cc_at(CI, CC, 0.0, -0.2, n=300)
+    self.assertAlmostEqual(seq[-1][1], p.STOP_HOLD_DECEL, delta=0.005)
+    self.assertTrue(CI.CC.stop_hold)
 
   def test_acc_available_follows_cruise_main(self):
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)

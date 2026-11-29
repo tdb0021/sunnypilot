@@ -192,16 +192,22 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
       v_ego = CS.out.vEgo
-      # Stop hold: latched once LongControl is stopping and the truck is (nearly) stopped. It is kept
-      # until the planner asks to drive off (not stopping and accel >= STOP_HOLD_RELEASE_ACCEL), or
-      # the truck is rolling above STOP_HOLD_EXIT_SPEED, then the normal brake logic takes over.
+      # Stop hold: latched once the truck is actually stopped (vEgo < STOP_HOLD_ENTER_SPEED) while
+      # LongControl is stopping or the friction brake is already on. It is kept until the planner asks
+      # to drive off (not stopping and accel >= STOP_HOLD_RELEASE_ACCEL), or the truck is rolling above
+      # STOP_HOLD_EXIT_SPEED, then the brake logic below takes over.
       if self.stop_hold:
         if v_ego > p.STOP_HOLD_EXIT_SPEED or (not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL):
           self.stop_hold = False
-      elif stopping and v_ego < p.STOP_HOLD_ENTER_SPEED:
+      elif (stopping or self.brake_mode) and v_ego < p.STOP_HOLD_ENTER_SPEED:
         self.stop_hold = True
+      # Below LOW_SPEED_BRAKE_SPEED, once the friction brake is on, the -0.3 coast exit does not apply:
+      # the engine idles at about +50 Nm there and cannot slow the truck, so releasing the brake lets
+      # it creep (route 15, 12:40:48). Only a drive-off request (accel >= STOP_HOLD_RELEASE_ACCEL)
+      # releases it.
+      low_speed = v_ego < p.LOW_SPEED_BRAKE_SPEED
       if self.stop_hold:
-        # Ramp the decel in toward the hold value (never above the old stopping brake, never positive).
+        # Firm hold, ramped in slowly from the decel being applied (never positive).
         prev = self.accel if self.brake_mode else min(accel, p.STOPPING_BRAKE_ACCEL)
         accel = max(p.STOP_HOLD_DECEL, min(prev, p.STOPPING_BRAKE_ACCEL) - p.STOP_HOLD_JERK * DT_CTRL)
         braking = True
@@ -209,9 +215,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         accel = min(accel, p.STOPPING_BRAKE_ACCEL)
         braking = True
       elif self.brake_mode:
-        braking = accel < p.BRAKE_EXIT_ACCEL
+        braking = accel < (p.STOP_HOLD_RELEASE_ACCEL if low_speed else p.BRAKE_EXIT_ACCEL)
       else:
         braking = accel <= p.BRAKE_ENTER_ACCEL
+      if braking and low_speed and not self.stop_hold:
+        # While rolling, the brake request follows the planner but never eases toward 0: at least
+        # LOW_SPEED_BRAKE_DECEL so the pressure does not go to 0 before the stop. No step to the hold.
+        accel = min(accel, p.LOW_SPEED_BRAKE_DECEL)
       self.brake_mode = braking
       self.accel = accel
       active = True
