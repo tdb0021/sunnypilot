@@ -108,7 +108,8 @@ class CarInterface(CarInterfaceBase):
         # 0.5 s is still a guess for Cummins turbo lag. The torque map is the open-road
         # fit (550 Nm per m/s^2 + 200 Nm). ki is 0.3 so a speed error can add torque.
         # get_pid_accel_limits stops the planner where that line hits 720 Nm.
-        # Below 1 m/s the controller drops ACC; stock never held a stop with ACC on.
+        # Stops are held by the friction brake request down to 0 (no low-speed handback). The stock
+        # standstill bits are never sent.
         ret.longitudinalActuatorDelay = 0.5
         ret.longitudinalTuning.kiBP = [0.]
         ret.longitudinalTuning.kiV = [0.3]
