@@ -124,14 +124,20 @@ class CarControllerParams:
   # Below this speed the controller drops ACC instead of creeping or holding.
   LOW_SPEED_HANDBACK = 1.0  # m/s
 
-  # First alpha-long drive, 15-28 m/s, flat, brake off. The ECM tracked the request
-  # and the truck still ran 4-6 m/s under set speed: 0.2-0.35 m/s^2 produced ~0 accel.
-  # Hold was ~160-175 Nm in 5th and ~190-270 Nm in 6th. Gain was ~540 Nm per m/s^2
-  # in 5th and ~710 in 6th. 550 and 200 sit between those gears. No gear term yet.
-  # The planner accel cap is (MAX_TORQUE_CMD - TORQUE_OFFSET) / TORQUE_FROM_ACCEL,
-  # (720 - 200) / 550 ≈ 0.945 m/s^2, where this line reaches the command cap.
-  TORQUE_FROM_ACCEL = 550.0  # Nm / (m/s^2)
-  TORQUE_OFFSET = 200.0      # Nm at 0 m/s^2
+  # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
+  # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes
+  # 0e, 0f, 10, 6 and 11 (ECM_1 torque tracks the DAS_3 request, so manual pedal torque counts).
+  # BASE is the zero-accel hold torque, about 25 + 0.28 * v^2 Nm. GAIN is Nm per m/s^2 above that
+  # hold and rises with speed as the gear gets taller. The old fixed 200 + 550 * accel was only
+  # right near 25-28 m/s: it gave ~1.7 m/s^2 for a 0.3 request at 11 mph and ~0.2 at 65 mph.
+  # GAIN at 25 m/s and above sits at the low edge of the thin data. 35 m/s is extrapolated.
+  TORQUE_MAP_BP = [0., 5., 10., 15., 20., 25., 30., 35.]                    # m/s
+  TORQUE_BASE = [10., 15., 30., 55., 95., 200., 255., 290.]                 # Nm at 0 m/s^2
+  TORQUE_GAIN = [130., 200., 265., 360., 470., 540., 670., 670.]            # Nm / (m/s^2)
+  # The planner accel cap is still the old line, (MAX_TORQUE_CMD - TORQUE_OFFSET) / TORQUE_FROM_ACCEL,
+  # (720 - 200) / 550 ~= 0.945 m/s^2. It is conservative at every speed and is not used for the torque.
+  TORQUE_FROM_ACCEL = 550.0  # Nm / (m/s^2), planner accel cap only
+  TORQUE_OFFSET = 200.0      # Nm, planner accel cap only
   MIN_TORQUE_CMD = -120.0
   MAX_TORQUE_CMD = 720.0
   # The DAS_3 engine torque request may rise at most this fast (decreases are not limited).

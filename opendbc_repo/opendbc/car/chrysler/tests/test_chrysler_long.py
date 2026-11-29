@@ -1,8 +1,11 @@
 import unittest
 
+import numpy as np
+
 from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.chrysler.carcontroller import torque_base, torque_gain
 from opendbc.car.chrysler.interface import CarInterface
 from opendbc.car.chrysler.values import CAR, DBC, CarControllerParams, ChryslerSafetyFlags
 
@@ -213,24 +216,76 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.longControlState = LongCtrlState.pid
     return CI, CC
 
+  def test_speed_dependent_torque_map_values(self):
+    p = CarControllerParams
+    self.assertEqual(p.TORQUE_MAP_BP, [0., 5., 10., 15., 20., 25., 30., 35.])
+    self.assertEqual(p.TORQUE_BASE, [10., 15., 30., 55., 95., 200., 255., 290.])
+    self.assertEqual(p.TORQUE_GAIN, [130., 200., 265., 360., 470., 540., 670., 670.])
+    # Exact at the breakpoints.
+    for bp, base, gain in zip(p.TORQUE_MAP_BP, p.TORQUE_BASE, p.TORQUE_GAIN, strict=True):
+      self.assertEqual(torque_base(bp), base)
+      self.assertEqual(torque_gain(bp), gain)
+    # Linear in between, clamped outside the table.
+    self.assertAlmostEqual(torque_base(12.5), 42.5)
+    self.assertAlmostEqual(torque_gain(12.5), 312.5)
+    self.assertAlmostEqual(torque_base(27.5), 227.5)
+    self.assertEqual(torque_base(-1.0), 10.0)
+    self.assertEqual(torque_base(50.0), 290.0)
+    self.assertEqual(torque_gain(50.0), 670.0)
+    # Both tables only ever increase with speed.
+    self.assertTrue(all(b >= a for a, b in zip(p.TORQUE_BASE, p.TORQUE_BASE[1:], strict=False)))
+    self.assertTrue(all(b >= a for a, b in zip(p.TORQUE_GAIN, p.TORQUE_GAIN[1:], strict=False)))
+
+  def test_controller_torque_follows_speed_map_and_cap(self):
+    p = CarControllerParams
+    for vego in (1.5, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 12.5):
+      with self.subTest(vego=vego):
+        for accel in (0.0, 0.3, 0.6, 1.0, 5.0):
+          CI, CC = self._long_ci(vego)
+          CC.actuators.accel = accel
+          want = min(float(np.interp(vego, p.TORQUE_MAP_BP, p.TORQUE_BASE)) +
+                     float(np.interp(vego, p.TORQUE_MAP_BP, p.TORQUE_GAIN)) * min(accel, p.ACCEL_MAX), p.MAX_TORQUE_CMD)
+          got = self._torques(CI, CC, 400)[-1]
+          self.assertLessEqual(got, p.MAX_TORQUE_CMD)
+          self.assertAlmostEqual(got, want, delta=0.25, msg=(vego, accel))
+    # Same request, much less torque at low speed than at highway speed (old map: 365 Nm for both).
+    lo, _ = self._long_ci(5.0)
+    hi, _ = self._long_ci(30.0)
+    _, CC = self._long_ci()
+    CC.actuators.accel = 0.3
+    self.assertLess(self._torques(lo, CC, 400)[-1], 100.0)
+    self.assertGreater(self._torques(hi, CC, 400)[-1], 400.0)
+
+  def test_rise_limit_is_5_nm_per_frame_at_every_speed(self):
+    for vego in (2.0, 10.0, 25.0, 33.0):
+      with self.subTest(vego=vego):
+        CI, CC = self._long_ci(vego)
+        CC.actuators.accel = 0.0
+        self._torques(CI, CC, 40)
+        CC.actuators.accel = 1.5
+        seq = self._torques(CI, CC, 400)
+        steps = [b - a for a, b in zip(seq, seq[1:], strict=False)]
+        self.assertLessEqual(max(steps), 5.0 + 1e-9)
+        self.assertTrue(any(abs(st - 5.0) < 1e-9 for st in steps))
+
   def test_torque_rise_step_is_250_nm_per_second(self):
     p = CarControllerParams
     self.assertEqual(p.TORQUE_RISE_RATE, 250.0)
     CI, CC = self._long_ci()
-    CC.actuators.accel = 0.2  # 310 Nm
+    CC.actuators.accel = 0.2  # 200 + 540 * 0.2 = 308 Nm at 25 m/s
     self._torques(CI, CC, 120)
-    self.assertEqual(self._torques(CI, CC, 2), [310.0])
+    self.assertEqual(self._torques(CI, CC, 2), [308.0])
     # DAS_3 is 50 Hz, so 250 Nm/s is 5 Nm (20 raw counts) per frame.
     CC.actuators.accel = 5.0  # clipped to MAX_TORQUE_CMD
     seq = self._torques(CI, CC, 200)
-    steps = [b - a for a, b in zip([310.0] + seq, seq, strict=False)]
+    steps = [b - a for a, b in zip([308.0] + seq, seq, strict=False)]
     self.assertEqual(len(seq), 100)
-    self.assertTrue(all(abs(st - 5.0) < 1e-9 for st in steps[:81]), steps[:5])
-    self.assertEqual(seq[0], 315.0)
+    self.assertTrue(all(abs(st - 5.0) < 1e-9 for st in steps[:82]), steps[:5])
+    self.assertEqual(seq[0], 313.0)
     self.assertEqual(seq[-1], p.MAX_TORQUE_CMD)
     self.assertLess(max(seq), p.MAX_TORQUE)
-    # 310 -> 720 Nm takes 82 frames, 1.64 s.
-    self.assertEqual(sum(1 for t in seq if t < p.MAX_TORQUE_CMD), 81)
+    # 308 -> 720 Nm takes 83 frames (82 full steps, then 2 Nm), 1.66 s.
+    self.assertEqual(sum(1 for t in seq if t < p.MAX_TORQUE_CMD), 82)
     self.assertTrue(all(0 <= b - a <= 5.0 + 1e-9 for a, b in zip(seq, seq[1:], strict=False)))
 
   def test_torque_decrease_is_not_limited(self):
@@ -238,38 +293,52 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = 5.0
     self._torques(CI, CC, 260)
     self.assertEqual(self._torques(CI, CC, 2), [CarControllerParams.MAX_TORQUE_CMD])
-    CC.actuators.accel = -0.1  # 145 Nm, still above the friction-brake threshold
-    self.assertEqual(self._torques(CI, CC, 2)[0], 550.0 * -0.1 + 200.0)
+    CC.actuators.accel = -0.1  # 200 - 54 = 146 Nm at 25 m/s, still above the friction-brake threshold
+    self.assertEqual(self._torques(CI, CC, 2)[0], 146.0)
     CC.actuators.accel = 0.2
     self._torques(CI, CC, 40)
     CC.actuators.accel = 0.0
-    self.assertEqual(self._torques(CI, CC, 2)[0], CarControllerParams.TORQUE_OFFSET)
+    self.assertEqual(self._torques(CI, CC, 2)[0], 200.0)
 
-  def test_torque_ramp_starts_from_brake_torque_after_brake_mode(self):
+  def test_torque_ramp_starts_from_base_torque_after_brake_mode(self):
     p = CarControllerParams
-    CI, CC = self._long_ci()
+    for vego, base in ((25.0, 200.0), (5.0, 15.0), (12.5, 42.5), (30.0, 255.0)):
+      with self.subTest(vego=vego):
+        CI, CC = self._long_ci(vego)
+        CC.actuators.accel = -1.0
+        seq = self._torques(CI, CC, 20)
+        # Brake mode still sends BRAKE_TORQUE.
+        self.assertTrue(all(t == p.BRAKE_TORQUE for t in seq))
+        # Leaving brake mode with a big request: the ramp is seeded at base(vEgo), not at -80 Nm,
+        # then rises 5 Nm per frame.
+        CC.actuators.accel = 0.9
+        seq = self._torques(CI, CC, 40)
+        self.assertEqual(seq[0], base + 5.0)
+        self.assertEqual(seq[1], base + 10.0)
+        self.assertTrue(all(abs((b - a) - 5.0) < 1e-9 for a, b in zip(seq, seq[1:], strict=False)))
+        # Dropping back into brake mode mid-ramp sends the brake torque, then re-seeds at base.
+        CC.actuators.accel = -0.5
+        self.assertEqual(self._torques(CI, CC, 2), [p.BRAKE_TORQUE])
+        CC.actuators.accel = 0.9
+        self.assertEqual(self._torques(CI, CC, 2), [base + 5.0])
+
+  def test_post_brake_seed_follows_speed_while_braking(self):
+    # The seed is refreshed every brake-mode frame, so it is base(vEgo) at the moment of exit.
+    CI, CC = self._long_ci(5.0)
     CC.actuators.accel = -1.0
-    seq = self._torques(CI, CC, 20)
-    self.assertTrue(all(t == p.BRAKE_TORQUE for t in seq))
-    # Leaving brake mode with a big request: no jump from -80 Nm.
-    CC.actuators.accel = 0.9  # 695 Nm
-    seq = self._torques(CI, CC, 40)
-    self.assertEqual(seq[0], p.BRAKE_TORQUE + 5.0)
-    self.assertEqual(seq[1], p.BRAKE_TORQUE + 10.0)
-    self.assertTrue(all(abs((b - a) - 5.0) < 1e-9 for a, b in zip(seq, seq[1:], strict=False)))
-    # Dropping back into brake mode mid-ramp resets to the brake torque, then ramps again.
-    CC.actuators.accel = -0.5
-    self.assertEqual(self._torques(CI, CC, 2), [p.BRAKE_TORQUE])
+    self._torques(CI, CC, 10)
+    CI.CS.out.vEgo = 30.0
+    self._torques(CI, CC, 2)
     CC.actuators.accel = 0.9
-    self.assertEqual(self._torques(CI, CC, 2), [p.BRAKE_TORQUE + 5.0])
+    self.assertEqual(self._torques(CI, CC, 2), [255.0 + 5.0])
 
   def test_torque_ramp_resets_on_engage_disengage_and_gas_override(self):
     p = CarControllerParams
     CI, CC = self._long_ci()
     CC.actuators.accel = 0.9  # 695 Nm
     seq = self._torques(CI, CC, 12)
-    # Fresh engage starts at the zero-accel hold torque, not 0 and not the full request.
-    self.assertEqual(seq[:3], [p.TORQUE_OFFSET, p.TORQUE_OFFSET + 5.0, p.TORQUE_OFFSET + 10.0])
+    # Fresh engage starts at base(vEgo) (200 Nm at 25 m/s), not 0 and not the full request.
+    self.assertEqual(seq[:3], [200.0, 205.0, 210.0])
     self.assertIsNotNone(CI.CC.torque_last)
 
     # Disengage drops to 0 and clears the ramp. Re-engage starts again from the hold torque.
@@ -278,18 +347,18 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertTrue(all(t == 0.0 for t in seq))
     self.assertIsNone(CI.CC.torque_last)
     CC.longActive = True
-    self.assertEqual(self._torques(CI, CC, 2), [p.TORQUE_OFFSET])
+    self.assertEqual(self._torques(CI, CC, 2), [200.0])
 
     # Gas override parks at -90 Nm and clears the ramp; releasing the pedal does not resume the old
     # value and does not start from -90 Nm either.
     self._torques(CI, CC, 60)
-    self.assertGreater(CI.CC.torque_last, p.TORQUE_OFFSET + 50)
+    self.assertGreater(CI.CC.torque_last, 200.0 + 50)
     CI.CS.out.gasPressed = True
     seq = self._torques(CI, CC, 4)
     self.assertTrue(all(t == p.GAS_OVERRIDE_TORQUE for t in seq))
     self.assertIsNone(CI.CC.torque_last)
     CI.CS.out.gasPressed = False
-    self.assertEqual(self._torques(CI, CC, 2), [p.TORQUE_OFFSET])
+    self.assertEqual(self._torques(CI, CC, 2), [200.0])
 
     # Brake pedal and the low-speed handback also clear it.
     self._torques(CI, CC, 20)
@@ -304,8 +373,8 @@ class TestChryslerLongitudinal(unittest.TestCase):
   def test_low_requests_are_not_delayed_by_the_ramp(self):
     # A request at or below the hold torque is sent as is, also on a fresh engage.
     CI, CC = self._long_ci()
-    CC.actuators.accel = -0.1  # 145 Nm
-    self.assertEqual(self._torques(CI, CC, 2), [145.0])
+    CC.actuators.accel = -0.1  # 146 Nm at 25 m/s
+    self.assertEqual(self._torques(CI, CC, 2), [146.0])
 
   def _brake_frames(self, CI, CC, n_apply):
     """Run n_apply controller frames, return (DECEL_REQ, ACC_DECEL m/s^2, torque Nm) per DAS_3 frame sent."""
@@ -343,8 +412,8 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = 0.05
     seq = self._brake_frames(CI, CC, 4)
     self.assertEqual({f[0] for f in seq}, {0})
-    # Leaving brake mode still ramps from the brake torque at 5 Nm per frame (unchanged).
-    self.assertEqual([f[2] for f in seq][:2], [p.BRAKE_TORQUE + 5.0, p.BRAKE_TORQUE + 10.0])
+    # Leaving brake mode ramps from base(25 m/s) = 200 Nm at 5 Nm per frame.
+    self.assertEqual([f[2] for f in seq][:2], [205.0, 210.0])
     # And it is not braking again until -0.25: -0.24 is now a normal request.
     for a in (0.0, -0.1, -0.24, -0.2499):
       CC.actuators.accel = a
@@ -386,7 +455,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
       CC.actuators.accel = -0.1
       seq = self._brake_frames(CI, CC, 4)
       self.assertEqual({f[0] for f in seq}, {0})
-      self.assertEqual(seq[0][2], 145.0)  # a fresh engage starts from the neutral torque, and -0.1 is below it
+      self.assertEqual(seq[0][2], 146.0)  # a fresh engage starts from base(25 m/s) = 200 Nm, and -0.1 is below it
 
     brake_then(lambda CI, CC: setattr(CC, "longActive", False))
     brake_then(lambda CI, CC: setattr(CI.CS.out, "gasPressed", True))
@@ -424,7 +493,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = 0.2
     CC.actuators.longControlState = LongCtrlState.pid
     sig = self._settled_das3(CI, CC)
-    self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], 550.0 * 0.2 + 200.0)
+    self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], 200.0 + 540.0 * 0.2)
     self.assertEqual(sig["ENGINE_TORQUE_REQUEST_MAX"], 1)
     self.assertEqual(sig["DISABLE_FUEL_SHUTOFF"], 1)
     self.assertEqual(sig["GR_MAX_REQ"], 0)
@@ -432,7 +501,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertEqual(sig["ACC_DECEL_REQ"], 0)
     self.assertLessEqual(sig["ENGINE_TORQUE_REQUEST"], CarControllerParams.MAX_TORQUE_CMD)
 
-    # At the 2.0 m/s^2 controller clip the line is 1300 Nm. The command cap holds it at 720.
+    # At the 2.0 m/s^2 controller clip the line is 1280 Nm at 25 m/s. The command cap holds it at 720.
     CC.actuators.accel = 5.0
     sig = self._settled_das3(CI, CC)
     self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], CarControllerParams.MAX_TORQUE_CMD)
@@ -460,7 +529,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     # Above it the command is back on the torque line.
     CC.actuators.accel = 0.1
     sig = self._settled_das3(CI, CC)
-    self.assertAlmostEqual(sig["ENGINE_TORQUE_REQUEST"], 550.0 * 0.1 + 200.0, delta=0.25)
+    self.assertAlmostEqual(sig["ENGINE_TORQUE_REQUEST"], 200.0 + 540.0 * 0.1, delta=0.25)
     self.assertEqual(sig["ACC_DECEL_REQ"], 0)
     self.assertEqual(sig["ACC_DECEL_REQ"], 0)
     self.assertEqual(sig["GR_MAX_REQ"], 0)

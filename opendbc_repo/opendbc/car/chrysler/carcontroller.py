@@ -1,3 +1,5 @@
+import numpy as np
+
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
@@ -12,6 +14,18 @@ from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 DAS_3_DT = 2 * DT_CTRL  # DAS_3 is sent every other control frame (50 Hz)
+
+
+def torque_base(v_ego):
+  """Zero-accel hold torque (Nm) at this speed."""
+  p = CarControllerParams
+  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_BASE))
+
+
+def torque_gain(v_ego):
+  """Torque per m/s^2 of requested accel (Nm) at this speed."""
+  p = CarControllerParams
+  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_GAIN))
 
 
 class CarController(CarControllerBase, MadsCarController, CarControllerExt, IntelligentCruiseButtonManagementInterface):
@@ -118,19 +132,18 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     return new_actuators, can_sends
 
-  def _limit_torque_rise(self, target):
+  def _limit_torque_rise(self, target, v_ego):
     """Limit how fast the DAS_3 torque request rises, per DAS_3 frame. Decreases pass through.
 
-    The ramp starts from the last torque we sent: after brake mode that is BRAKE_TORQUE, so the first
-    frame is that plus one step. The ECM delivered torque is not parsed, and in brake mode it only sits
-    near engine friction below the request, so it would just lengthen the ramp. After a disengage or a
-    gas override (torque_last is None) the ECM was not following our number, so start from the
-    zero-accel hold torque (TORQUE_OFFSET) rather than the parked 0 / -90 Nm, which would sag the
-    truck for about a second.
+    The ramp starts from the last value we seeded: in brake mode that is the zero-accel hold torque at
+    the current speed (torque_base), not the -80 Nm BRAKE_TORQUE actually sent, so the first frame after
+    brake mode is the hold torque plus one step. After a disengage or a gas override (torque_last is
+    None) the ECM was not following our number, so start from the hold torque at this speed rather than
+    the parked 0 / -90 Nm, which would sag the truck for about a second.
     """
     p = CarControllerParams
     if self.torque_last is None:
-      torque = min(target, p.TORQUE_OFFSET)
+      torque = min(target, torque_base(v_ego))
     else:
       torque = min(target, self.torque_last + p.TORQUE_RISE_RATE * DAS_3_DT)
     self.torque_last = torque
@@ -187,10 +200,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         # Inside the hysteresis band the request can be above 0, which the safety rejects as ACC_DECEL.
         decel = min(self.accel, 0.0)
         gr_max = 4 if self.accel <= p.HARD_BRAKE_DECEL else 0
-        # Leaving brake mode ramps up from this last sent value.
-        self.torque_last = torque
+        # Leaving brake mode ramps up from the hold torque at this speed, not from BRAKE_TORQUE.
+        self.torque_last = torque_base(CS.out.vEgo)
       else:
-        torque = p.TORQUE_FROM_ACCEL * accel + p.TORQUE_OFFSET
+        torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
         torque = min(max(torque, p.MIN_TORQUE_CMD), p.MAX_TORQUE_CMD)
         decel = p.INACTIVE_DECEL
         gr_max = 0
@@ -200,7 +213,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # DAS_3 and DAS_5 are 50 Hz on this truck. DAS_3's counter is the real one.
     if self.frame % 2 == 0:
       if ramp:
-        torque = self._limit_torque_rise(torque)
+        torque = self._limit_torque_rise(torque, CS.out.vEgo)
       sends.append(chryslercan.create_das_3(self.packer, active, torque, decel, braking,
                                             torque_max, fuel_shutoff, gr_max, CS.stock_acc_available))
       sends.append(chryslercan.create_das_5(self.packer, CS.out.vEgo))
