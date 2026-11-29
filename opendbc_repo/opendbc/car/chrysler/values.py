@@ -115,6 +115,9 @@ class CarControllerParams:
 
   # Friction brake below this. Clip 2 held a friction brake for 4.4 s down to -2.75.
   BRAKE_ENTER_ACCEL = -0.25  # m/s^2
+  # Once in brake mode, stay there until the request is back above this. The 0.3 m/s^2 gap keeps
+  # a request that hovers around BRAKE_ENTER_ACCEL from toggling DECEL_REQ every few frames.
+  BRAKE_EXIT_ACCEL = 0.05  # m/s^2
   # Below this decel, also send the GR_MAX_REQ=4 stock used at the bottom of the hard stop.
   HARD_BRAKE_DECEL = -2.0
   # Stock ACC was never engaged below 3.6 kph, and standstill/go were never set.

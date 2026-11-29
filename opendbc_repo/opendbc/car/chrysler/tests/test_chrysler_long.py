@@ -307,6 +307,92 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = -0.1  # 145 Nm
     self.assertEqual(self._torques(CI, CC, 2), [145.0])
 
+  def _brake_frames(self, CI, CC, n_apply):
+    """Run n_apply controller frames, return (DECEL_REQ, ACC_DECEL m/s^2, torque Nm) per DAS_3 frame sent."""
+    out = []
+    for _ in range(n_apply):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4:
+          raw_decel = ((dat[2] & 0x0F) << 8) | dat[3]
+          raw_trq = ((dat[0] & 0x1F) << 8) | dat[1]
+          out.append(((dat[4] >> 4) & 0x7, raw_decel * 0.004885 - 16.0, raw_trq * 0.25 - 500.0))
+    return out
+
+  def test_brake_mode_has_hysteresis(self):
+    p = CarControllerParams
+    self.assertEqual(p.BRAKE_ENTER_ACCEL, -0.25)
+    self.assertEqual(p.BRAKE_EXIT_ACCEL, 0.05)
+    CI, CC = self._long_ci()
+    # Above the enter threshold: not braking.
+    for a in (0.2, 0.0, -0.2, -0.2499):
+      CC.actuators.accel = a
+      self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 6)}, {0}, a)
+    # Enter at exactly BRAKE_ENTER_ACCEL.
+    CC.actuators.accel = -0.25
+    seq = self._brake_frames(CI, CC, 6)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertTrue(all(f[2] == p.BRAKE_TORQUE for f in seq))
+    # Chatter around -0.25, and up to just below the exit threshold, stays in brake mode.
+    for a in (-0.24, -0.26, -0.2, -0.25, -0.1, 0.0, 0.049, -0.3, -0.2349):
+      CC.actuators.accel = a
+      seq = self._brake_frames(CI, CC, 4)
+      self.assertEqual({f[0] for f in seq}, {1}, a)
+      self.assertTrue(all(f[2] == p.BRAKE_TORQUE for f in seq), a)
+    # Exit at >= BRAKE_EXIT_ACCEL.
+    CC.actuators.accel = 0.05
+    seq = self._brake_frames(CI, CC, 4)
+    self.assertEqual({f[0] for f in seq}, {0})
+    # Leaving brake mode still ramps from the brake torque at 5 Nm per frame (unchanged).
+    self.assertEqual([f[2] for f in seq][:2], [p.BRAKE_TORQUE + 5.0, p.BRAKE_TORQUE + 10.0])
+    # And it is not braking again until -0.25: -0.24 is now a normal request.
+    for a in (0.0, -0.1, -0.24, -0.2499):
+      CC.actuators.accel = a
+      self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 4)}, {0}, a)
+    CC.actuators.accel = -0.25
+    self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 4)}, {1})
+
+  def test_brake_mode_decel_never_positive_inside_hysteresis_band(self):
+    # The safety only accepts ACC_DECEL <= 0 (raw <= 3275) in brake mode.
+    CI, CC = self._long_ci()
+    CC.actuators.accel = -1.0
+    self._brake_frames(CI, CC, 4)
+    for a in (-0.5, -0.1, 0.0, 0.03, 0.0499):
+      CC.actuators.accel = a
+      seq = self._brake_frames(CI, CC, 4)
+      self.assertTrue(all(f[0] == 1 and f[1] <= 0.0 for f in seq), (a, seq))
+    CC.actuators.accel = -0.1
+    seq = self._brake_frames(CI, CC, 2)
+    self.assertAlmostEqual(seq[0][1], -0.1, delta=0.005)
+    CC.actuators.accel = 0.03
+    self.assertAlmostEqual(self._brake_frames(CI, CC, 2)[0][1], 0.0, delta=0.005)
+
+  def test_brake_mode_resets_on_disengage_override_brake_pedal_and_handback(self):
+    p = CarControllerParams
+
+    def brake_then(change):
+      CI, CC = self._long_ci()
+      CC.actuators.accel = -1.0
+      self._brake_frames(CI, CC, 4)
+      self.assertTrue(CI.CC.brake_mode)
+      change(CI, CC)
+      self._brake_frames(CI, CC, 4)
+      self.assertFalse(CI.CC.brake_mode)
+      # Back in the normal state: -0.1 is a plain request, not braking.
+      CI.CS.out.gasPressed = False
+      CI.CS.out.brakePressed = False
+      CI.CS.out.vEgo = 25.0
+      CC.longActive = True
+      CC.actuators.accel = -0.1
+      seq = self._brake_frames(CI, CC, 4)
+      self.assertEqual({f[0] for f in seq}, {0})
+      self.assertEqual(seq[0][2], 145.0)  # a fresh engage starts from the neutral torque, and -0.1 is below it
+
+    brake_then(lambda CI, CC: setattr(CC, "longActive", False))
+    brake_then(lambda CI, CC: setattr(CI.CS.out, "gasPressed", True))
+    brake_then(lambda CI, CC: setattr(CI.CS.out, "brakePressed", True))
+    brake_then(lambda CI, CC: setattr(CI.CS.out, "vEgo", p.LOW_SPEED_HANDBACK - 0.1))
+
   def test_acc_available_follows_cruise_main(self):
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
     CI = CarInterface(CP, CP_SP)
@@ -366,10 +452,16 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertEqual(sig["GR_MAX_REQ"], 0)
     self.assertEqual(sig["ACC_DECEL_REQ"], 1)
 
-    # Above the friction-brake threshold the command stays on the torque line.
+    # Brake mode is held until the request is back above BRAKE_EXIT_ACCEL (+0.05).
     CC.actuators.accel = -0.1
+    sig = self._das3(CI, CC)
+    self.assertEqual(sig["ENGINE_TORQUE_REQUEST"], CarControllerParams.BRAKE_TORQUE)
+    self.assertEqual(sig["ACC_DECEL_REQ"], 1)
+    # Above it the command is back on the torque line.
+    CC.actuators.accel = 0.1
     sig = self._settled_das3(CI, CC)
-    self.assertAlmostEqual(sig["ENGINE_TORQUE_REQUEST"], 550.0 * -0.1 + 200.0, delta=0.25)
+    self.assertAlmostEqual(sig["ENGINE_TORQUE_REQUEST"], 550.0 * 0.1 + 200.0, delta=0.25)
+    self.assertEqual(sig["ACC_DECEL_REQ"], 0)
     self.assertEqual(sig["ACC_DECEL_REQ"], 0)
     self.assertEqual(sig["GR_MAX_REQ"], 0)
     self.assertAlmostEqual(sig["ACC_DECEL"], CarControllerParams.INACTIVE_DECEL, places=3)

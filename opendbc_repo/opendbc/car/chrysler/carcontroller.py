@@ -32,6 +32,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.accel = 0.0
     # Last DAS_3 torque we sent while openpilot long is driving it. None when there is nothing to ramp from.
     self.torque_last = None
+    # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL, left at BRAKE_EXIT_ACCEL.
+    self.brake_mode = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, CC, CC_SP, CS)
@@ -154,6 +156,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       gr_max = 0
       # The ECM follows the pedal, not this number, so there is nothing to ramp from.
       self.torque_last = None
+      self.brake_mode = False
     elif (not CC.longActive) or CS.out.brakePressed or handback:
       self.accel = 0.0
       active = False
@@ -164,11 +167,16 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       fuel_shutoff = False
       gr_max = 0
       self.torque_last = None
+      self.brake_mode = False
     else:
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
       if CC.actuators.longControlState == LongCtrlState.stopping:
         accel = min(accel, p.BRAKE_ENTER_ACCEL)
-      braking = accel <= p.BRAKE_ENTER_ACCEL
+      if self.brake_mode:
+        braking = accel < p.BRAKE_EXIT_ACCEL
+      else:
+        braking = accel <= p.BRAKE_ENTER_ACCEL
+      self.brake_mode = braking
       self.accel = accel
       active = True
       torque_max = True
@@ -176,7 +184,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if braking:
         # Stock keeps about -80 Nm of engine request while ACC_DECEL is active.
         torque = p.BRAKE_TORQUE
-        decel = self.accel
+        # Inside the hysteresis band the request can be above 0, which the safety rejects as ACC_DECEL.
+        decel = min(self.accel, 0.0)
         gr_max = 4 if self.accel <= p.HARD_BRAKE_DECEL else 0
         # Leaving brake mode ramps up from this last sent value.
         self.torque_last = torque
