@@ -131,11 +131,27 @@ class CarControllerParams:
   # left at raw >= DRAG_EXIT_TORQUE after at least DRAG_MIN_DWELL s. Out of drag the request is never
   # below DRAG_WINDOW_FLOOR, so the -35..-8 Nm window is not requested. Reset on disengage, gas override,
   # brake pedal, brake mode and below DRAG_MIN_SPEED.
+  # (Entry/exit rules by lead presence are described with the DRAG_ENTER_OVERSPEED constants below.)
   DRAG_MIN_SPEED = 15.0       # m/s
   DRAG_ENTER_TORQUE = -35.0   # Nm
   DRAG_EXIT_TORQUE = 20.0     # Nm
   DRAG_MIN_DWELL = 1.0        # s
   DRAG_WINDOW_FLOOR = -8.0    # Nm
+  # No-lead cruise (CC.hudControl.leadVisible False and a set speed known): the drag state is driven by
+  # overspeed = vEgo - set speed (CC.hudControl.setSpeed, the cluster set speed in m/s), not by the
+  # PI-inflated request. Enter at DRAG_ENTER_OVERSPEED (3 mph, same size as the planner's no-lead buffer) when
+  # the raw request is at or below DRAG_WINDOW_FLOOR, hold while above DRAG_RELEASE_OVERSPEED (0.75 mph) or
+  # not decelerating, release at or below it once the (0.3 s filtered) aEgo is negative, or at/below the set
+  # speed whatever aEgo does. Below 3 mph over with no lead the request is only floored at DRAG_WINDOW_FLOOR.
+  DRAG_ENTER_OVERSPEED = 1.34     # m/s, 3 mph
+  DRAG_RELEASE_OVERSPEED = 0.335  # m/s, 0.75 mph
+  DRAG_AEGO_FILTER_TAU = 0.3      # s
+  # With a lead (or no set speed): the raw -35 Nm entry above, but no re-entry for DRAG_LEAD_LOCKOUT s after a
+  # window exit unless the commanded accel is at or below DRAG_LOCKOUT_ACCEL.
+  DRAG_LEAD_LOCKOUT = 3.0         # s
+  DRAG_LOCKOUT_ACCEL = -0.6       # m/s^2
+  # Leaving drag through the window ramps the request up from DRAG_WINDOW_FLOOR at TORQUE_RISE_RATE instead
+  # of jumping to the request.
   # Friction brake from this request down. Stopping (LongControlState.stopping) always brakes.
   BRAKE_ENTER_ACCEL = COAST_BRAKE_ACCEL
   # Once in brake mode, stay there until the request is back at or above this: COAST_BRAKE_ACCEL + 0.4.

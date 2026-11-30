@@ -422,6 +422,9 @@ class TestChryslerLongitudinal(unittest.TestCase):
   def test_coast_zone_uses_no_friction_brake_and_floors_the_torque(self):
     p = CarControllerParams
     self.assertEqual(p.COAST_TORQUE_FLOOR, -60.0)
+    self.assertEqual((p.DRAG_ENTER_OVERSPEED, p.DRAG_RELEASE_OVERSPEED, p.DRAG_LEAD_LOCKOUT, p.DRAG_LOCKOUT_ACCEL), (1.34, 0.335, 3.0, -0.6))
+    self.assertAlmostEqual(p.DRAG_ENTER_OVERSPEED / 0.44704, 3.0, delta=0.01)  # 3 mph
+    self.assertAlmostEqual(p.DRAG_RELEASE_OVERSPEED / 0.44704, 0.75, delta=0.01)  # 0.75 mph
     # Stays within the ECM minimum (-80..-92 Nm) and the panda minimum, and above BRAKE_TORQUE.
     self.assertGreater(p.COAST_TORQUE_FLOOR, p.BRAKE_TORQUE)
     self.assertGreaterEqual(p.COAST_TORQUE_FLOOR, p.MIN_TORQUE)
@@ -451,18 +454,34 @@ class TestChryslerLongitudinal(unittest.TestCase):
       return p.COAST_TORQUE_FLOOR if raw <= p.DRAG_ENTER_TORQUE else max(raw, p.DRAG_WINDOW_FLOOR)
     return max(raw, p.COAST_TORQUE_FLOOR)
 
-  def test_recovery_from_the_coast_floor_is_at_the_hold_torque_not_from_the_floor(self):
+  def test_recovery_from_the_coast_floor_ramps_from_minus_8_at_5_nm_per_frame(self):
     CI, CC = self._long_ci(25.0)
     CC.actuators.accel = -0.6
     self.assertEqual(self._torques(CI, CC, 40)[-1], -60.0)
-    CC.actuators.accel = 0.0  # request back to zero: the hold torque at once, once the drag dwell is over
-    self._apply_until(CI, CC, lambda: not CI.CC.drag)
-    self.assertEqual(self._torques(CI, CC, 2)[0], 200.0)
+    CC.actuators.accel = 0.0  # request back to zero: once the drag dwell is over the request ramps up from -8
+    seq = self._after_exit(self._run_until(CI, CC, lambda: not CI.CC.drag) + self._torques(CI, CC, 100))
+    self.assertEqual(seq[:4], [-3.0, 2.0, 7.0, 12.0])  # 250 Nm/s from -8, not a jump to the 200 Nm hold torque
+    self.assertEqual(seq[41], 200.0)  # the ramp ends at the request (200 Nm)
     CC.actuators.accel = -0.6
-    self._torques(CI, CC, 110)  # in drag again, past the dwell
-    CC.actuators.accel = 0.5  # 200 + 270 = 470 Nm: hold torque + 5 Nm per frame, not -60 + 5
-    seq = self._torques(CI, CC, 8)
-    self.assertEqual(seq[:3], [205.0, 210.0, 215.0])
+    self._torques(CI, CC, 110)  # in drag again (accel -0.6 bypasses the lockout), past the dwell
+    self.assertTrue(CI.CC.drag)
+    CC.actuators.accel = 0.5  # 200 + 270 = 470 Nm: again -8 + 5 Nm per frame
+    seq = self._after_exit(self._run_until(CI, CC, lambda: not CI.CC.drag) + self._torques(CI, CC, 8))
+    self.assertEqual(seq[:3], [-3.0, 2.0, 7.0])
+
+  def _run_until(self, CI, CC, cond, limit=400):
+    """Like _torques but until cond() holds after a frame; returns every DAS_3 torque sent on the way."""
+    out = []
+    for _ in range(limit):
+      out.extend(self._torques(CI, CC, 1))
+      if cond():
+        return out
+    self.fail("condition not reached")
+
+  def _after_exit(self, seq):
+    """The part of a torque sequence from the first value that is not the -60 drag floor."""
+    i = next(k for k, t in enumerate(seq) if t != -60.0)
+    return seq[i:]
 
   def _apply_until(self, CI, CC, cond, limit=400):
     for n in range(limit):
@@ -531,16 +550,17 @@ class TestChryslerLongitudinal(unittest.TestCase):
       CC.actuators.accel = a
       self.assertEqual(self._torques(CI, CC, 6), [-60.0] * 3, a)
       self.assertTrue(CI.CC.drag)
-    # Exit at >= +20 Nm: the request goes out as it is.
+    # Exit at >= +20 Nm: the request ramps up from -8 Nm (see the exit ramp tests) to the request.
     CC.actuators.accel = self.A_EXIT
-    seq = self._torques(CI, CC, 4)
+    seq = self._torques(CI, CC, 60)
     self.assertFalse(CI.CC.drag)
     self.assertAlmostEqual(seq[-1], 200.0 + 540.0 * self.A_EXIT, delta=0.3)
     # Out of drag again: -8 clamp, and a request in the window does not re-enter until -35.
     CC.actuators.accel = -0.40
     self.assertEqual(self._step_torque(CI, CC, 4), -8.0)
     self.assertFalse(CI.CC.drag)
-    CC.actuators.accel = self.A_ENTER
+    CC.actuators.accel = self.A_ENTER  # (re-entry within 3 s of the exit is locked out, see the lockout test)
+    self._apply_until(CI, CC, lambda: CI.CC.drag)
     self.assertEqual(self._step_torque(CI, CC, 4), -60.0)  # no dwell to enter
     self.assertTrue(CI.CC.drag)
 
@@ -564,6 +584,239 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = self.A_ENTER
     self._torques(CI, CC, 300)
     self.assertTrue(CI.CC.drag)
+
+  # --- Task 35: drag entry/exit by overspeed with no lead; lockout with a lead; exit ramp ---
+  # Set speed 25 m/s unless a test says otherwise; overspeed = vEgo - set speed. At 25 m/s raw = 200 + 540 * accel.
+  def _nolead_ci(self, over, accel=-0.4, vego=25.0, a_ego=-0.2):
+    CI, CC = self._long_ci(vego)
+    CC.hudControl.setSpeed = vego - over
+    CC.hudControl.leadVisible = False
+    CI.CS.out.aEgo = a_ego
+    CC.actuators.accel = accel
+    return CI, CC
+
+  def test_nolead_drag_enters_only_at_3_mph_over_and_a_request_at_or_below_minus_8(self):
+    MPH = 0.44704
+    # 3 mph over and raw -16 Nm (accel -0.4): drag at once, no ramp into it.
+    CI, CC = self._nolead_ci(3.0 * MPH + 0.01)
+    self.assertEqual(self._torques(CI, CC, 2), [-60.0])
+    self.assertTrue(CI.CC.drag)
+    # A hair under 3 mph over: no drag, only the -8 floor.
+    CI, CC = self._nolead_ci(3.0 * MPH - 0.01)
+    self.assertEqual(self._step_torque(CI, CC, 40), -8.0)
+    self.assertFalse(CI.CC.drag)
+    # 3 mph over but the request is above -8 Nm (the controller does not want slowing): no drag, request as is.
+    CI, CC = self._nolead_ci(3.0 * MPH + 0.01, accel=-0.3704)  # raw 0 Nm
+    self.assertAlmostEqual(self._step_torque(CI, CC, 40), 0.0, delta=0.3)
+    self.assertFalse(CI.CC.drag)
+    # raw exactly around -8 Nm (accel -0.3852): -7.4 Nm no, -8.5 Nm yes
+    CI, CC = self._nolead_ci(2.0, accel=-0.3830)
+    self._torques(CI, CC, 10)
+    self.assertFalse(CI.CC.drag)
+    CC.actuators.accel = -0.3860
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+    # And the planner's PI-inflated -0.43..-0.69 request does NOT enter drag below 3 mph over (the Task 34 bug).
+    for over in (-1.0, 0.0, 0.3, 0.6, 1.0, 1.3):
+      CI, CC = self._nolead_ci(over)
+      sent = []
+      for i in range(61):
+        CC.actuators.accel = 0.2 - 0.015 * i  # 0.2 -> -0.7 (the friction brake starts at -0.7)
+        if CC.actuators.accel <= -0.699:
+          break
+        sent.extend(self._torques(CI, CC, 4))
+      self.assertFalse(CI.CC.drag, over)
+      self.assertTrue(all(t >= -8.0 for t in sent), (over, min(sent)))
+
+  def test_nolead_drag_holds_inside_the_3_mph_window(self):
+    CI, CC = self._nolead_ci(1.5)
+    self._torques(CI, CC, 10)
+    self.assertTrue(CI.CC.drag)
+    # Held for many seconds (well past the 1 s dwell) at any overspeed above 0.75 mph, with any request below
+    # +20 Nm and whether or not the truck is decelerating.
+    for over, a_ego in ((1.5, -0.3), (1.2, -0.1), (0.9, 0.2), (0.5, 0.3), (0.36, 0.1)):
+      CC.hudControl.setSpeed = 25.0 - over
+      CI.CS.out.aEgo = a_ego
+      for accel in (-0.5, -0.4, -0.36, -0.34):  # raw -70 .. +16 Nm: all below the +20 Nm exit
+        CC.actuators.accel = accel
+        self.assertEqual(self._torques(CI, CC, 100), [-60.0] * 50, (over, a_ego, accel))
+        self.assertTrue(CI.CC.drag)
+    # Above 3 mph over it also holds (e.g. a set speed drop), request -60 the whole time.
+    CC.hudControl.setSpeed = 25.0 - 4.0
+    CI.CS.out.aEgo = -0.3
+    self.assertEqual(self._torques(CI, CC, 300), [-60.0] * 150)
+
+  def test_nolead_drag_releases_at_0_75_mph_over_while_decelerating(self):
+    MPH = 0.44704
+    CI, CC = self._nolead_ci(2.0)
+    self._torques(CI, CC, 150)  # in drag, dwell over
+    self.assertTrue(CI.CC.drag)
+    # Still decelerating (aEgo < 0) just above the release speed: held. Just below it: released.
+    CC.hudControl.setSpeed = 25.0 - (0.75 * MPH + 0.02)
+    self._torques(CI, CC, 60)
+    self.assertTrue(CI.CC.drag)
+    CC.hudControl.setSpeed = 25.0 - (0.75 * MPH - 0.02)
+    self._torques(CI, CC, 2)
+    self.assertFalse(CI.CC.drag)
+    # Released: no re-entry until 3 mph over again, just the -8 floor.
+    self.assertEqual(self._step_torque(CI, CC, 40), -8.0)
+    self.assertFalse(CI.CC.drag)
+    # NOT decelerating (aEgo > 0) in the 0.75 mph band: stays in drag ...
+    CI, CC = self._nolead_ci(2.0, a_ego=0.2)
+    self._torques(CI, CC, 150)
+    CC.hudControl.setSpeed = 25.0 - 0.2
+    self._torques(CI, CC, 100)
+    self.assertTrue(CI.CC.drag)
+    # ... but at or below the set speed it releases whatever aEgo does (never fall back under it in drag).
+    CC.hudControl.setSpeed = 25.0 + 0.01
+    self._torques(CI, CC, 2)
+    self.assertFalse(CI.CC.drag)
+    # The release uses the filtered aEgo: one noisy positive sample does not hold it, a sustained one does.
+    CI, CC = self._nolead_ci(2.0, a_ego=-0.2)
+    self._torques(CI, CC, 150)
+    CC.hudControl.setSpeed = 25.0 - 0.2
+    CI.CS.out.aEgo = 0.3  # one sample
+    CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+    CI.CS.out.aEgo = -0.2
+    self._torques(CI, CC, 2)
+    self.assertFalse(CI.CC.drag)
+
+  def test_nolead_drag_still_leaves_at_plus_20_after_the_dwell(self):
+    CI, CC = self._nolead_ci(2.0)
+    CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+    self.assertTrue(CI.CC.drag)
+    CC.actuators.accel = 0.0  # raw 200 Nm while still 2 m/s over: leave after the 1 s dwell
+    held = 0
+    while CI.CC.drag:
+      CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      held += 1
+      self.assertLess(held, 200)
+    self.assertEqual(held, 100)
+
+  def test_lead_keeps_the_minus_35_entry_with_a_3_second_lockout(self):
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.setSpeed = 25.0
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = self.A_ENTER
+    self.assertEqual(self._step_torque(CI, CC, 4), -60.0)  # enters at raw -35 as before, with no overspeed
+    self.assertTrue(CI.CC.drag)
+    CC.actuators.accel = 0.0
+    self._apply_until(CI, CC, lambda: not CI.CC.drag)  # exit after the 1 s dwell
+    # Request back at -0.436 (raw -35.4): locked out for exactly 3.00 s after the exit.
+    CC.actuators.accel = self.A_ENTER
+    n = self._apply_until(CI, CC, lambda: CI.CC.drag)
+    self.assertEqual(n, 300)
+    # ... and meanwhile only the -8 floor is requested (never the -35..-8 window).
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.setSpeed = 25.0
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    CC.actuators.accel = 0.0
+    self._apply_until(CI, CC, lambda: not CI.CC.drag)
+    CC.actuators.accel = self.A_ENTER
+    sent = []
+    for _ in range(140):
+      sent.extend(self._torques(CI, CC, 2))
+    self.assertTrue(all(t >= -8.0 for t in sent))
+    # A commanded accel <= -0.6 bypasses the lockout at once.
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.setSpeed = 25.0
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    CC.actuators.accel = 0.0
+    self._apply_until(CI, CC, lambda: not CI.CC.drag)
+    CC.actuators.accel = -0.5999  # a hair above: still locked
+    self._torques(CI, CC, 20)
+    self.assertFalse(CI.CC.drag)
+    CC.actuators.accel = -0.6001
+    self._torques(CI, CC, 2)
+    self.assertTrue(CI.CC.drag)
+    # No set speed known (setSpeed 0) behaves like a lead: the -35 entry and the lockout.
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.leadVisible = False
+    CC.hudControl.setSpeed = 0.0
+    CC.actuators.accel = self.A_NOT_ENTER
+    self._torques(CI, CC, 20)
+    self.assertFalse(CI.CC.drag)
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+
+  def test_lockout_does_not_apply_without_a_window_exit(self):
+    # Brake mode / disengage / gas clear the drag state without a window exit: no lockout afterwards.
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.setSpeed = 25.0
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+    CC.actuators.accel = -0.8
+    self._brake_frames(CI, CC, 4)
+    self.assertFalse(CI.CC.drag)
+    CC.actuators.accel = -0.2999
+    self._brake_frames(CI, CC, 4)
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+
+  def test_nolead_has_no_lockout_between_overspeed_events(self):
+    CI, CC = self._nolead_ci(2.0)
+    self._torques(CI, CC, 150)
+    CC.hudControl.setSpeed = 25.0 - 0.1
+    self._torques(CI, CC, 4)
+    self.assertFalse(CI.CC.drag)
+    CC.hudControl.setSpeed = 25.0 - 1.5  # over again
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+
+  def test_drag_exit_ramps_from_minus_8_at_250_nm_per_second(self):
+    # Lead logic exit with a big request (raw 470 Nm): -3, 2, 7, ... 5 Nm per DAS_3 frame from -8, then it
+    # reaches the request. The old behavior was -60 -> hold torque 200 -> +5 steps.
+    CI, CC = self._long_ci(25.0)
+    CC.actuators.accel = -0.6
+    self._torques(CI, CC, 120)
+    CC.actuators.accel = 0.5
+    seq = self._after_exit(self._run_until(CI, CC, lambda: not CI.CC.drag) + self._torques(CI, CC, 200))
+    self.assertEqual(seq[:3], [-3.0, 2.0, 7.0])
+    diffs = np.diff(seq[:80])
+    self.assertTrue(np.allclose(diffs, 5.0), diffs)  # 250 Nm/s all the way through the hold torque (200)
+    self.assertEqual(seq[95], 470.0)
+    # The peak torque slope: 5 Nm per 20 ms = 250 Nm/s, vs a 270+ Nm step before.
+    self.assertLessEqual(float(np.max(np.diff(seq))), 5.0)
+    # Overspeed release (no lead) ramps too: request 92 Nm (accel -0.2), released at 0.3 m/s over.
+    CI, CC = self._nolead_ci(2.0)  # enters drag at accel -0.4 (raw -16 Nm)
+    self._torques(CI, CC, 150)
+    CC.actuators.accel = -0.2
+    CC.hudControl.setSpeed = 25.0 - 0.3
+    seq = self._after_exit(self._torques(CI, CC, 1) + self._torques(CI, CC, 80))
+    self.assertEqual(seq[:3], [-3.0, 2.0, 7.0])
+    self.assertAlmostEqual(seq[-1], 92.0, delta=0.3)
+    self.assertFalse(CI.CC.drag_exit_ramp)  # the ramp is over once the request is reached
+
+  def test_exit_ramp_is_cleared_by_brake_mode_gas_disengage_and_low_speed(self):
+    for name in ("brake_mode", "gas", "longActive", "slow"):
+      with self.subTest(name=name):
+        CI, CC = self._long_ci(25.0)
+        CC.actuators.accel = -0.6
+        self._torques(CI, CC, 120)
+        CC.actuators.accel = 0.5
+        self._apply_until(CI, CC, lambda ci=CI: ci.CC.drag_exit_ramp)
+        self.assertFalse(CI.CC.drag)
+        if name == "brake_mode":
+          CC.actuators.accel = -0.8
+          self._brake_frames(CI, CC, 4)
+        elif name == "gas":
+          CI.CS.out.gasPressed = True
+          self._torques(CI, CC, 2)
+        elif name == "longActive":
+          CC.longActive = False
+          self._torques(CI, CC, 2)
+        else:
+          CI.CS.out.vEgo = 14.0
+          self._torques(CI, CC, 2)
+        self.assertFalse(CI.CC.drag_exit_ramp)
 
   def test_drag_is_off_below_15_mps_and_resets_when_speed_drops(self):
     p = CarControllerParams

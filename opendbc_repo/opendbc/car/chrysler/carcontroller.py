@@ -54,6 +54,12 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
     self.drag = False
     self.drag_frame = 0
+    # Controller frame of the last window exit (for the lead re-entry lockout), and True while the request is
+    # ramping up from DRAG_WINDOW_FLOOR after such an exit (see _limit_torque_rise).
+    self.drag_exit_frame = -10**9
+    self.drag_exit_ramp = False
+    # aEgo low-passed (DRAG_AEGO_FILTER_TAU) for the no-lead drag release; None until first use.
+    self.a_ego_filt = None
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, CC, CC_SP, CS)
@@ -160,6 +166,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     p = CarControllerParams
     if self.torque_last is None:
       torque = min(target, torque_base(v_ego))
+    elif self.drag_exit_ramp:
+      # Just left the drag state through the window: rise from where _drag_window_torque seeded torque_last
+      # (DRAG_WINDOW_FLOOR) at the same rate, instead of jumping to the hold torque. Back to the normal rule
+      # once the request is reached or the ramp passes the hold torque (where both rules agree).
+      torque = min(target, self.torque_last + p.TORQUE_RISE_RATE * DAS_3_DT)
+      if torque >= target or torque >= torque_base(v_ego):
+        self.drag_exit_ramp = False
     else:
       # The limit only applies above the hold torque: coming back from the coast floor (or a lower
       # request) jumps to base(vEgo) and rises 5 Nm per frame above that.
@@ -167,27 +180,58 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.torque_last = torque
     return torque
 
-  def _drag_window_torque(self, raw):
+  def _leave_drag(self):
+    """Leave the drag state through the window: remember when (lead lockout) and ramp the request up from
+    DRAG_WINDOW_FLOOR (-8 Nm, where the ECM follows the request again) instead of jumping to it."""
+    self.drag = False
+    self.drag_exit_frame = self.frame
+    if self.torque_last is not None:
+      self.torque_last = CarControllerParams.DRAG_WINDOW_FLOOR
+      self.drag_exit_ramp = True
+
+  def _drag_window_torque(self, raw, accel, v_ego, a_ego, set_speed, lead):
     """Ram HD, vEgo >= DRAG_MIN_SPEED, not in brake mode: keep the DAS_3 torque request out of the cliff.
 
     The ECM follows the request 1:1 above about -8 Nm and falls to engine drag (about -125 Nm) over the
     next ~25 Nm, so a request in between flips the truck between the two. raw is base + gain * accel.
-    Enter the drag state at raw <= DRAG_ENTER_TORQUE and send COAST_TORQUE_FLOOR; leave it at
-    raw >= DRAG_EXIT_TORQUE once it has lasted DRAG_MIN_DWELL. Outside drag never request below
-    DRAG_WINDOW_FLOOR. No ramp into drag.
+    In drag the request is COAST_TORQUE_FLOOR; out of drag it is never below DRAG_WINDOW_FLOOR.
+
+    No lead (leadVisible False) and a set speed known: overspeed = v_ego - set_speed decides.
+    Enter at overspeed >= DRAG_ENTER_OVERSPEED with raw <= DRAG_WINDOW_FLOOR; hold; release at overspeed <=
+    DRAG_RELEASE_OVERSPEED while decelerating (filtered aEgo < 0), at or below the set speed regardless, or at
+    raw >= DRAG_EXIT_TORQUE once DRAG_MIN_DWELL has passed. Less than 3 mph over: only the -8 floor, never drag.
+    With a lead (or no set speed): enter at raw <= DRAG_ENTER_TORQUE, but not within DRAG_LEAD_LOCKOUT s of an
+    exit unless accel <= DRAG_LOCKOUT_ACCEL; leave at raw >= DRAG_EXIT_TORQUE after DRAG_MIN_DWELL.
+    No ramp into drag; the ramp out is in _limit_torque_rise.
     """
     p = CarControllerParams
+    no_lead = (not lead) and set_speed > 0.0
+    over = v_ego - set_speed
     if self.drag:
-      if raw >= p.DRAG_EXIT_TORQUE and (self.frame - self.drag_frame) * DT_CTRL >= p.DRAG_MIN_DWELL:
-        self.drag = False
-    elif raw <= p.DRAG_ENTER_TORQUE:
-      self.drag = True
-      self.drag_frame = self.frame
+      dwell_ok = (self.frame - self.drag_frame) * DT_CTRL >= p.DRAG_MIN_DWELL
+      release = no_lead and (over <= 0.0 or (over <= p.DRAG_RELEASE_OVERSPEED and a_ego < 0.0))
+      if release or (raw >= p.DRAG_EXIT_TORQUE and dwell_ok):
+        self._leave_drag()
+    else:
+      if no_lead:
+        enter = over >= p.DRAG_ENTER_OVERSPEED and raw <= p.DRAG_WINDOW_FLOOR
+      else:
+        locked = (self.frame - self.drag_exit_frame) * DT_CTRL < p.DRAG_LEAD_LOCKOUT and accel > p.DRAG_LOCKOUT_ACCEL
+        enter = raw <= p.DRAG_ENTER_TORQUE and not locked
+      if enter:
+        self.drag = True
+        self.drag_frame = self.frame
+        self.drag_exit_ramp = False
     return p.COAST_TORQUE_FLOOR if self.drag else max(raw, p.DRAG_WINDOW_FLOOR)
 
   def _long_control_messages(self, CC, CS):
     p = CarControllerParams
     gas_override = CS.out.gasPressed and CC.enabled and not CS.out.brakePressed
+    # aEgo low-pass for the no-lead drag release (every frame, so it is warm when the drag state needs it).
+    if self.a_ego_filt is None:
+      self.a_ego_filt = CS.out.aEgo
+    else:
+      self.a_ego_filt += (CS.out.aEgo - self.a_ego_filt) * DT_CTRL / (CarControllerParams.DRAG_AEGO_FILTER_TAU + DT_CTRL)
     # No low-speed handback: the friction brake request stays active down to and at standstill.
     # ACC_STANDSTILL and ACC_GO are never sent (create_das_3 always packs them as 0).
     ramp = False
@@ -207,6 +251,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.brake_mode = False
       self.stop_hold = False
       self.drag = False
+      self.drag_exit_ramp = False
     elif (not CC.longActive) or CS.out.brakePressed:
       self.accel = 0.0
       active = False
@@ -220,6 +265,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.brake_mode = False
       self.stop_hold = False
       self.drag = False
+      self.drag_exit_ramp = False
     else:
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
@@ -268,12 +314,15 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         # Leaving brake mode ramps up from the hold torque at this speed, not from BRAKE_TORQUE.
         self.torque_last = torque_base(CS.out.vEgo)
         self.drag = False
+        self.drag_exit_ramp = False
       else:
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
         if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
-          torque = self._drag_window_torque(torque)
+          torque = self._drag_window_torque(torque, accel, v_ego, self.a_ego_filt, CC.hudControl.setSpeed,
+                                            CC.hudControl.leadVisible)
         else:
           self.drag = False
+          self.drag_exit_ramp = False
         # Coast zone: no friction brake, the request just falls toward the coast floor.
         torque = min(max(torque, p.COAST_TORQUE_FLOOR), p.MAX_TORQUE_CMD)
         decel = p.INACTIVE_DECEL
