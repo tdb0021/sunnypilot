@@ -123,6 +123,19 @@ class CarControllerParams:
   # at 1250-1750 rpm (route 11) and stock requested down to -91 Nm without brake mode, so -60 is
   # always followed and leaves margin above the -80 sent in brake mode. The panda accepts -120.
   COAST_TORQUE_FLOOR = -60.0  # Nm
+  # Ram HD drag-state torque window (vEgo >= DRAG_MIN_SPEED, outside brake mode). Route 16 follow: the
+  # ECM torque follows the DAS_3 request 1:1 down to about -8 Nm, then falls to engine drag (about
+  # -125 Nm, -0.43 m/s^2) over the next ~25 Nm, so a request of -0.2..-0.3 m/s^2 (raw map torque
+  # -35..-8 Nm) flips the truck between -0.1 and -0.5 m/s^2 with 3-4.5 m/s^3 jerk.
+  # raw = base + gain * accel. Drag state: entered at raw <= DRAG_ENTER_TORQUE (send COAST_TORQUE_FLOOR),
+  # left at raw >= DRAG_EXIT_TORQUE after at least DRAG_MIN_DWELL s. Out of drag the request is never
+  # below DRAG_WINDOW_FLOOR, so the -35..-8 Nm window is not requested. Reset on disengage, gas override,
+  # brake pedal, brake mode and below DRAG_MIN_SPEED.
+  DRAG_MIN_SPEED = 15.0       # m/s
+  DRAG_ENTER_TORQUE = -35.0   # Nm
+  DRAG_EXIT_TORQUE = 20.0     # Nm
+  DRAG_MIN_DWELL = 1.0        # s
+  DRAG_WINDOW_FLOOR = -8.0    # Nm
   # Friction brake from this request down. Stopping (LongControlState.stopping) always brakes.
   BRAKE_ENTER_ACCEL = COAST_BRAKE_ACCEL
   # Once in brake mode, stay there until the request is back at or above this: COAST_BRAKE_ACCEL + 0.4.

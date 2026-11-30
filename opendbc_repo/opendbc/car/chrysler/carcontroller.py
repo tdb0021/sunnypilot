@@ -50,6 +50,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.brake_mode = False
     # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
     self.stop_hold = False
+    # Ram HD drag-state torque window (see DRAG_* in values.py). True while the coast request is pinned
+    # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
+    self.drag = False
+    self.drag_frame = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, CC, CC_SP, CS)
@@ -163,6 +167,24 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.torque_last = torque
     return torque
 
+  def _drag_window_torque(self, raw):
+    """Ram HD, vEgo >= DRAG_MIN_SPEED, not in brake mode: keep the DAS_3 torque request out of the cliff.
+
+    The ECM follows the request 1:1 above about -8 Nm and falls to engine drag (about -125 Nm) over the
+    next ~25 Nm, so a request in between flips the truck between the two. raw is base + gain * accel.
+    Enter the drag state at raw <= DRAG_ENTER_TORQUE and send COAST_TORQUE_FLOOR; leave it at
+    raw >= DRAG_EXIT_TORQUE once it has lasted DRAG_MIN_DWELL. Outside drag never request below
+    DRAG_WINDOW_FLOOR. No ramp into drag.
+    """
+    p = CarControllerParams
+    if self.drag:
+      if raw >= p.DRAG_EXIT_TORQUE and (self.frame - self.drag_frame) * DT_CTRL >= p.DRAG_MIN_DWELL:
+        self.drag = False
+    elif raw <= p.DRAG_ENTER_TORQUE:
+      self.drag = True
+      self.drag_frame = self.frame
+    return p.COAST_TORQUE_FLOOR if self.drag else max(raw, p.DRAG_WINDOW_FLOOR)
+
   def _long_control_messages(self, CC, CS):
     p = CarControllerParams
     gas_override = CS.out.gasPressed and CC.enabled and not CS.out.brakePressed
@@ -184,6 +206,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self.drag = False
     elif (not CC.longActive) or CS.out.brakePressed:
       self.accel = 0.0
       active = False
@@ -196,6 +219,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self.drag = False
     else:
       accel = min(max(float(CC.actuators.accel), p.ACCEL_MIN), p.ACCEL_MAX)
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
@@ -243,8 +267,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         gr_max = 4 if self.accel <= p.HARD_BRAKE_DECEL else 0
         # Leaving brake mode ramps up from the hold torque at this speed, not from BRAKE_TORQUE.
         self.torque_last = torque_base(CS.out.vEgo)
+        self.drag = False
       else:
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
+        if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
+          torque = self._drag_window_torque(torque)
+        else:
+          self.drag = False
         # Coast zone: no friction brake, the request just falls toward the coast floor.
         torque = min(max(torque, p.COAST_TORQUE_FLOOR), p.MAX_TORQUE_CMD)
         decel = p.INACTIVE_DECEL
