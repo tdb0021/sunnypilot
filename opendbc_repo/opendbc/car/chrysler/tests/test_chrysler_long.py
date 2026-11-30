@@ -616,8 +616,8 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = -0.3860
     self._torques(CI, CC, 4)
     self.assertTrue(CI.CC.drag)
-    # And the planner's PI-inflated -0.43..-0.69 request does NOT enter drag below 3 mph over (the Task 34 bug).
-    for over in (-1.0, 0.0, 0.3, 0.6, 1.0, 1.3):
+    # At or below the set speed the planner's PI-inflated -0.43..-0.69 request never enters drag (the Task 34 bug).
+    for over in (-1.0, -0.01, 0.0):
       CI, CC = self._nolead_ci(over)
       sent = []
       for i in range(61):
@@ -627,6 +627,103 @@ class TestChryslerLongitudinal(unittest.TestCase):
         sent.extend(self._torques(CI, CC, 4))
       self.assertFalse(CI.CC.drag, over)
       self.assertTrue(all(t >= -8.0 for t in sent), (over, min(sent)))
+    # Above the set speed (but under 3 mph over) it enters only once the request reaches -0.5 (creep entry, Task 38).
+    for over in (0.01, 0.3, 0.6, 1.0, 1.3):
+      CI, CC = self._nolead_ci(over)
+      for i in range(61):
+        CC.actuators.accel = 0.2 - 0.015 * i
+        self._torques(CI, CC, 4)
+        if CI.CC.drag:
+          break
+      self.assertTrue(CI.CC.drag, over)
+      self.assertLessEqual(CC.actuators.accel, CarControllerParams.DRAG_CREEP_ACCEL + 1e-9, over)
+      self.assertGreater(CC.actuators.accel, CarControllerParams.DRAG_CREEP_ACCEL - 3 * 0.015 - 1e-9, over)  # 0.1 s persistence = 3 steps
+
+  def test_nolead_creep_entry_above_set_speed_at_minus_0_5(self):
+    MPH = 0.44704
+    # 0.4 mph over (the 12:02 CT downgrade taps): -0.4999 no drag, -0.5 drag, no ramp into it.
+    CI, CC = self._nolead_ci(0.4 * MPH, accel=-0.4999)
+    self.assertEqual(self._step_torque(CI, CC, 40), -8.0)
+    self.assertFalse(CI.CC.drag)
+    CC.actuators.accel = -0.5
+    # Needs 0.1 s in a row (enters on the 11th controller frame): -8 until then, then -60 with no ramp.
+    self.assertEqual(self._torques(CI, CC, 10), [-8.0] * 5)
+    self.assertFalse(CI.CC.drag)
+    self.assertEqual(self._torques(CI, CC, 2), [-60.0])
+    self.assertTrue(CI.CC.drag)
+    self.assertTrue(CI.CC.drag_creep)
+    # A condition that breaks before 0.1 s (vEgo noise across the set speed) restarts the count.
+    CI, CC = self._nolead_ci(0.4 * MPH, accel=-0.6)
+    for _ in range(10):
+      CC.hudControl.setSpeed = 25.0 - 0.4 * MPH
+      self._torques(CI, CC, 8)
+      CC.hudControl.setSpeed = 25.0 + 0.01
+      self._torques(CI, CC, 1)
+    self.assertFalse(CI.CC.drag)
+    # At or below the set speed: no creep entry, even at -0.69 (just above the friction brake).
+    for over in (0.0, -0.2):
+      CI, CC = self._nolead_ci(over, accel=-0.69)
+      self.assertEqual(self._step_torque(CI, CC, 40), -8.0)
+      self.assertFalse(CI.CC.drag, over)
+    # A creep drag is not dropped by the 0.75 mph decelerating release: it holds while decelerating inside the band ...
+    CI, CC = self._nolead_ci(0.4 * MPH, accel=-0.55, a_ego=-0.3)
+    self._torques(CI, CC, 10)
+    self.assertEqual(self._torques(CI, CC, 200), [-60.0] * 100)
+    self.assertTrue(CI.CC.drag)
+    # ... and releases at or below the set speed (whatever the request), then ramps out from -8.
+    CC.hudControl.setSpeed = 25.0
+    sent = self._torques(CI, CC, 4)
+    self.assertFalse(CI.CC.drag)
+    self.assertTrue(all(t >= -8.0 for t in sent), sent)
+    # It still leaves at raw >= +20 Nm after the 1 s dwell while above the set speed.
+    CI, CC = self._nolead_ci(0.4 * MPH, accel=-0.55, a_ego=-0.3)
+    for _ in range(11):  # entry on the 11th frame (0.1 s after the first)
+      CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+    self.assertTrue(CI.CC.drag)
+    CC.actuators.accel = 0.0
+    held = 0
+    while CI.CC.drag:
+      CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      held += 1
+      self.assertLess(held, 200)
+    self.assertEqual(held, 100)
+    # A 3 mph entry is still a normal (non-creep) drag and keeps the 0.75 mph decelerating release
+    # (request above -0.5 here, so no creep re-entry).
+    CI, CC = self._nolead_ci(3.0 * MPH + 0.01, accel=-0.45)
+    self._torques(CI, CC, 150)
+    self.assertTrue(CI.CC.drag)
+    self.assertFalse(CI.CC.drag_creep)
+    CC.hudControl.setSpeed = 25.0 - (0.75 * MPH - 0.02)
+    self._torques(CI, CC, 2)
+    self.assertFalse(CI.CC.drag)
+    # With the request at or below -0.5 when that release happens, the creep rule takes it straight back
+    # (still above the set speed) and holds it to the set speed.
+    CI, CC = self._nolead_ci(3.0 * MPH + 0.01, accel=-0.55)
+    self._torques(CI, CC, 150)
+    CC.hudControl.setSpeed = 25.0 - (0.75 * MPH - 0.02)
+    self.assertEqual(self._torques(CI, CC, 20), [-60.0] * 10)  # no -8 Nm frame at the hand-over
+    self.assertTrue(CI.CC.drag)
+    self.assertTrue(CI.CC.drag_creep)
+
+  def test_creep_entry_does_not_change_the_lead_logic(self):
+    # With a lead, above the set speed and accel -0.5 (raw -70 Nm) inside the 3 s lockout: still locked out.
+    CI, CC = self._long_ci(25.0)
+    CC.hudControl.setSpeed = 24.5
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = self.A_ENTER
+    self._torques(CI, CC, 4)
+    self.assertTrue(CI.CC.drag)
+    self.assertFalse(CI.CC.drag_creep)
+    CC.actuators.accel = 0.0
+    self._apply_until(CI, CC, lambda: not CI.CC.drag)
+    CC.actuators.accel = -0.5
+    n = self._apply_until(CI, CC, lambda: CI.CC.drag)
+    self.assertEqual(n, 300)
+    self.assertFalse(CI.CC.drag_creep)
+    # And a lead drag is never released by overspeed (at or below the set speed it holds below +20 Nm).
+    CC.hudControl.setSpeed = 26.0
+    self._torques(CI, CC, 100)
+    self.assertTrue(CI.CC.drag)
 
   def test_nolead_drag_holds_inside_the_3_mph_window(self):
     CI, CC = self._nolead_ci(1.5)
