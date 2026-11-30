@@ -18,7 +18,17 @@ long brake because it only released near 0 m/s^2. With no lead:
   and FCW, so a real stop or a hazard is never softened;
 * with a lead present nothing changes.
 
-Only the Ram HD with openpilot longitudinal is gated in, so no other platform is affected.
+Speed controller (controlsd/LongControl): inside the buffer the set-speed error is treated as on target.
+While there is no lead, both plan sources are plain cruise (not a lead, the model/e2e, a curve, a map or a
+speed-limit target), no stop is planned, and vEgo is 0 to NO_LEAD_BUFFER over the set speed, the accel PI
+integrator (no_lead_buffer_integrator):
+* never winds up gas: it may rise only to unwind a decel request, and stops at zero;
+* winds up decel only until the output (integrator + a_target) reaches NO_LEAD_PI_FLOOR, which is closed
+  throttle at every speed but 0.2 m/s^2 short of the friction-brake entry (BRAKE_ENTER_ACCEL). An integrator
+  already below that holds.
+So a downgrade creep (truck accelerating past a small cruise decel) still gets closed throttle, but no longer
+winds the request into the brake. The plan's own a_target (the feedforward) always passes through, so a planner
+request below the floor still brakes.
 """
 import numpy as np
 
@@ -51,3 +61,27 @@ def limit_no_lead_decel(a_target: float, v_ego: float, v_cruise: float, has_lead
   if a_target <= NO_LEAD_HARD_ACCEL:
     return a_target
   return max(a_target, no_lead_min_accel(v_ego, v_cruise))
+
+
+def in_no_lead_buffer(v_ego: float, v_cruise: float, has_lead: bool, plan_cruise: bool, plan_sp_cruise: bool,
+                      should_stop: bool) -> bool:
+  """True when the PI must not wind away from zero: no lead, plain cruise targets, 0 < overspeed <= NO_LEAD_BUFFER."""
+  if has_lead or should_stop or not plan_cruise or not plan_sp_cruise:
+    return False
+  over = v_ego - v_cruise
+  return 0.0 < over <= NO_LEAD_BUFFER
+
+
+# Lowest PI output the no-lead buffer winds to. Closed throttle at every speed (raw torque is at the
+# DRAG_WINDOW_FLOOR by -0.42 at 74 mph) and 0.2 m/s^2 above the -0.7 friction-brake entry.
+NO_LEAD_PI_FLOOR = -0.5
+
+
+def no_lead_buffer_integrator(i_prev: float, i_new: float, a_target: float) -> float:
+  """Integrator after one PI step inside the no-lead buffer (see the module docstring)."""
+  if i_new > i_prev:
+    return min(i_new, max(i_prev, 0.0))
+  if i_new < i_prev:
+    return max(i_new, min(i_prev, NO_LEAD_PI_FLOOR - a_target, 0.0))
+  return i_new
+

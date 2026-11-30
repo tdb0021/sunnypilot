@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from opendbc.car.chrysler.values import CAR, CarControllerParams
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
   NO_LEAD_BUFFER, NO_LEAD_COAST_ACCEL, NO_LEAD_HARD_ACCEL, NO_LEAD_OVERSPEED_ACCEL, NO_LEAD_RAMP,
-  is_ram_hd_long, limit_no_lead_decel, no_lead_min_accel,
+  NO_LEAD_PI_FLOOR, in_no_lead_buffer, is_ram_hd_long, no_lead_buffer_integrator, limit_no_lead_decel, no_lead_min_accel,
 )
 
 V_CRUISE = 29.0  # 65 mph
@@ -77,3 +77,43 @@ class TestNoLeadBuffer(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+  def test_in_no_lead_buffer_only_for_plain_cruise_0_to_3_mph_over(self):
+    def buf(v_ego, lead=False, cruise=True, sp_cruise=True, stop=False):
+      return in_no_lead_buffer(v_ego, V_CRUISE, lead, cruise, sp_cruise, stop)
+    # 0 to 3 mph over: on target
+    for over in (0.01, 0.2, 0.7, NO_LEAD_BUFFER):
+      self.assertTrue(buf(V_CRUISE + over), over)
+    # at or below the set speed, or above the buffer: normal speed control
+    for over in (-1.0, 0.0, NO_LEAD_BUFFER + 0.01, 3.0):
+      self.assertFalse(buf(V_CRUISE + over), over)
+    # a lead, a lead/e2e plan (model stop, curve via model), a curve/map/speed-limit target, or a planned stop: normal
+    v = V_CRUISE + 0.5
+    self.assertFalse(buf(v, lead=True))
+    self.assertFalse(buf(v, cruise=False))
+    self.assertFalse(buf(v, sp_cruise=False))
+    self.assertFalse(buf(v, stop=True))
+
+  def test_pi_floor_is_closed_throttle_and_short_of_the_brake(self):
+    from opendbc.car.chrysler.carcontroller import torque_base, torque_gain
+    p = CarControllerParams
+    self.assertGreater(NO_LEAD_PI_FLOOR, p.BRAKE_ENTER_ACCEL + 0.15)
+    for v in (15.0, 20.0, 25.0, 29.0, 33.0, 36.0):
+      self.assertLessEqual(torque_base(v) + torque_gain(v) * NO_LEAD_PI_FLOOR, p.DRAG_WINDOW_FLOOR, v)
+
+  def test_buffer_integrator(self):
+    f = no_lead_buffer_integrator
+    # gas side: no wind-up from zero or above, unwind of a decel integrator stops at zero
+    self.assertEqual(f(0.3, 0.31, -0.1), 0.3)
+    self.assertEqual(f(0.0, 0.01, -0.1), 0.0)
+    self.assertEqual(f(-0.3, -0.29, -0.1), -0.29)
+    self.assertEqual(f(-0.001, 0.002, -0.1), 0.0)
+    # decel side: unwinds gas and winds decel down to the floor, holds below it
+    self.assertEqual(f(0.3, 0.29, -0.15), 0.29)
+    self.assertAlmostEqual(f(-0.3, -0.36, -0.15), NO_LEAD_PI_FLOOR + 0.15)
+    self.assertEqual(f(-0.5, -0.51, -0.15), -0.5)
+    # a planner request already below the floor: the integrator may still unwind gas to zero
+    self.assertEqual(f(0.3, 0.29, -1.5), 0.29)
+    self.assertEqual(f(0.001, -0.002, -1.5), 0.0)
+    self.assertEqual(f(-0.2, -0.2, -0.15), -0.2)
+
