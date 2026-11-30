@@ -54,11 +54,6 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
     self.drag = False
     self.drag_frame = 0
-    # True while in a drag state entered by the no-lead creep rule (above set speed, accel <= DRAG_CREEP_ACCEL).
-    self.drag_creep = False
-    # First / last controller frame of the current unbroken run of the creep condition (None when not met).
-    self.creep_since = None
-    self.creep_last = -10**9
     # Controller frame of the last window exit (for the lead re-entry lockout), and True while the request is
     # ramping up from DRAG_WINDOW_FLOOR after such an exit (see _limit_torque_rise).
     self.drag_exit_frame = -10**9
@@ -204,9 +199,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     No lead (leadVisible False) and a set speed known: overspeed = v_ego - set_speed decides.
     Enter at overspeed >= DRAG_ENTER_OVERSPEED with raw <= DRAG_WINDOW_FLOOR; hold; release at overspeed <=
     DRAG_RELEASE_OVERSPEED while decelerating (filtered aEgo < 0), at or below the set speed regardless, or at
-    raw >= DRAG_EXIT_TORQUE once DRAG_MIN_DWELL has passed. Less than 3 mph over: only the -8 floor, unless the
-    truck is above the set speed and accel <= DRAG_CREEP_ACCEL for DRAG_CREEP_PERSIST s (downgrade creep). It skips the
-    0.75 mph decelerating release; it leaves at or below the set speed or at raw >= DRAG_EXIT_TORQUE after the dwell.
+    raw >= DRAG_EXIT_TORQUE once DRAG_MIN_DWELL has passed. Less than 3 mph over: only the -8 floor, never drag.
     With a lead (or no set speed): enter at raw <= DRAG_ENTER_TORQUE, but not within DRAG_LEAD_LOCKOUT s of an
     exit unless accel <= DRAG_LOCKOUT_ACCEL; leave at raw >= DRAG_EXIT_TORQUE after DRAG_MIN_DWELL.
     No ramp into drag; the ramp out is in _limit_torque_rise.
@@ -214,35 +207,20 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     p = CarControllerParams
     no_lead = (not lead) and set_speed > 0.0
     over = v_ego - set_speed
-    creep_cond = no_lead and over > 0.0 and accel <= p.DRAG_CREEP_ACCEL
-    if creep_cond:
-      if self.creep_since is None or self.frame - self.creep_last > 1:
-        self.creep_since = self.frame
-      self.creep_last = self.frame
-    else:
-      self.creep_since = None
     if self.drag:
       dwell_ok = (self.frame - self.drag_frame) * DT_CTRL >= p.DRAG_MIN_DWELL
-      decel_release = over <= p.DRAG_RELEASE_OVERSPEED and a_ego < 0.0 and not self.drag_creep
-      if decel_release and creep_cond:
-        # The creep rule would take it straight back: stay in drag as a creep drag (no one-frame -8 Nm blip).
-        self.drag_creep = True
-        decel_release = False
-      release = no_lead and (over <= 0.0 or decel_release)
+      release = no_lead and (over <= 0.0 or (over <= p.DRAG_RELEASE_OVERSPEED and a_ego < 0.0))
       if release or (raw >= p.DRAG_EXIT_TORQUE and dwell_ok):
         self._leave_drag()
     else:
-      creep = False
       if no_lead:
-        creep = creep_cond and (self.frame - self.creep_since) * DT_CTRL >= p.DRAG_CREEP_PERSIST - 1e-9
-        enter = (over >= p.DRAG_ENTER_OVERSPEED and raw <= p.DRAG_WINDOW_FLOOR) or creep
+        enter = over >= p.DRAG_ENTER_OVERSPEED and raw <= p.DRAG_WINDOW_FLOOR
       else:
         locked = (self.frame - self.drag_exit_frame) * DT_CTRL < p.DRAG_LEAD_LOCKOUT and accel > p.DRAG_LOCKOUT_ACCEL
         enter = raw <= p.DRAG_ENTER_TORQUE and not locked
       if enter:
         self.drag = True
         self.drag_frame = self.frame
-        self.drag_creep = creep and not (over >= p.DRAG_ENTER_OVERSPEED and raw <= p.DRAG_WINDOW_FLOOR)
         self.drag_exit_ramp = False
     return p.COAST_TORQUE_FLOOR if self.drag else max(raw, p.DRAG_WINDOW_FLOOR)
 

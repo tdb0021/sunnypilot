@@ -146,14 +146,6 @@ class CarControllerParams:
   DRAG_ENTER_OVERSPEED = 1.34     # m/s, 3 mph
   DRAG_RELEASE_OVERSPEED = 0.335  # m/s, 0.75 mph
   DRAG_AEGO_FILTER_TAU = 0.3      # s
-  # No-lead downgrade creep: also enter when the truck is above the set speed at all and the commanded accel is
-  # at or below DRAG_CREEP_ACCEL, so engine drag takes over before the -0.7 friction brake. A drag entered this way
-  # is not released by the 0.75 mph decelerating rule (it starts inside that band and would drop on the next
-  # frame); it is released at or below the set speed, or at DRAG_EXIT_TORQUE after DRAG_MIN_DWELL.
-  DRAG_CREEP_ACCEL = -0.5         # m/s^2
-  # The creep entry needs its condition for DRAG_CREEP_PERSIST s in a row, so vEgo noise right at the set speed
-  # does not toggle one-frame drag pulses (replay of 1b 07:46:00 CT).
-  DRAG_CREEP_PERSIST = 0.1        # s
   # With a lead (or no set speed): the raw -35 Nm entry above, but no re-entry for DRAG_LEAD_LOCKOUT s after a
   # window exit unless the commanded accel is at or below DRAG_LOCKOUT_ACCEL.
   DRAG_LEAD_LOCKOUT = 3.0         # s
