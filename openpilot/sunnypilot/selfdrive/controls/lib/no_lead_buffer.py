@@ -34,6 +34,15 @@ import numpy as np
 
 from opendbc.car.chrysler.values import CAR
 
+# Plain-cruise set-speed error (longitudinal_planner.get_cruise_accel): the Ram HD uses vEgo through a first-order
+# filter with this time constant (s) instead of raw vEgo. At highway speed raw vEgo carries a ~1.2 Hz driveline /
+# wheel-speed ripple (~0.05 mph rms at 77 mph); fed straight into (set speed - vEgo) it becomes a ~1.2 Hz accel and
+# torque ripple (~19 Nm rms at 77 mph) that the truck answers, so cruise at a steady set speed hunts. 0.3 s halves
+# that torque ripple (route 21 replay). Trade-off: ~0.3 s more lag on the set-speed error, so a set-speed bump
+# overshoots a little more (still well inside NO_LEAD_BUFFER). Re-initialised to vEgo whenever long control is off
+# (engage, gas override, cancel). Not applied to the lead/MPC, model/e2e, stopping or buffer logic.
+CRUISE_V_EGO_RC = 0.3
+
 NO_LEAD_BUFFER = 1.34           # m/s, 3 mph over the set speed before any real braking
 # Closed-throttle decel measured on this truck is about -0.33 m/s^2. -0.25 sits above the controller's
 # brake exit threshold (BRAKE_EXIT_ACCEL = -0.3), so a brake started above the buffer is released once
