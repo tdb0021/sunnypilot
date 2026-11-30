@@ -35,6 +35,8 @@ class LongitudinalPlannerSP:
     self.accel_boost_sp = AccelBoostSP()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
     self.no_lead_buffer = is_ram_hd_long(CP)
+    # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
+    mpc.fade_stop_distance = is_ram_hd_long(CP)
 
     self.output_v_target = 0.
     self.output_a_target = 0.
