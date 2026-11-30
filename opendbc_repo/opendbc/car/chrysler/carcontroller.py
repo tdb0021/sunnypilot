@@ -50,6 +50,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.brake_mode = False
     # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
     self.stop_hold = False
+    # Ram HD inch mode (see INCH_* in values.py): True from a gentle drive-off out of the hold until a real
+    # launch, stopping, 5 mph or override. inch_braking: the light brake request is on. inch_capped: at the 2 mph cap.
+    self.inch = False
+    self.inch_braking = False
+    self.inch_capped = False
     # Ram HD drag-state torque window (see DRAG_* in values.py). True while the coast request is pinned
     # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
     self.drag = False
@@ -189,6 +194,33 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = CarControllerParams.DRAG_WINDOW_FLOOR
       self.drag_exit_ramp = True
 
+  def _inch_brake(self, accel, v_ego):
+    """Ram HD inch mode brake request. Returns (accel to send, braking)."""
+    p = self.params
+    step = p.INCH_RAMP_RATE * DT_CTRL
+    if self.inch_capped:
+      self.inch_capped = v_ego > p.INCH_SPEED_CAP - p.INCH_CAP_HYST
+    else:
+      self.inch_capped = v_ego >= p.INCH_SPEED_CAP
+    if accel <= 0.0:
+      target = min(accel, p.INCH_HOLD_DECEL)
+    elif self.inch_capped:
+      target = p.INCH_HOLD_DECEL
+    else:
+      # Easing off: ramp toward INCH_HOLD_DECEL, then release and let the truck idle forward.
+      if self.inch_braking and self.accel + step < p.INCH_HOLD_DECEL:
+        return self.accel + step, True
+      if self.inch_braking:
+        self.inch_braking = False
+        return p.INCH_HOLD_DECEL, True
+      return accel, False
+    # Ease-on (or keep braking): from the current request, or from INCH_HOLD_DECEL if the brake was off.
+    prev = self.accel if self.inch_braking else p.INCH_HOLD_DECEL
+    self.inch_braking = True
+    if target <= p.BRAKE_ENTER_ACCEL or target < prev - p.INCH_BRAKE_MARGIN:
+      return target, True  # real braking: no ramp
+    return float(np.clip(target, prev - step, prev + step)), True
+
   def _drag_window_torque(self, raw, accel, v_ego, a_ego, set_speed, lead):
     """Ram HD, vEgo >= DRAG_MIN_SPEED, not in brake mode: keep the DAS_3 torque request out of the cliff.
 
@@ -250,6 +282,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self.inch = False
       self.drag = False
       self.drag_exit_ramp = False
     elif (not CC.longActive) or CS.out.brakePressed:
@@ -264,6 +297,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self.inch = False
       self.drag = False
       self.drag_exit_ramp = False
     else:
@@ -274,10 +308,30 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # LongControl is stopping or the friction brake is already on. It is kept until the planner asks
       # to drive off (not stopping and accel >= STOP_HOLD_RELEASE_ACCEL), or the truck is rolling above
       # STOP_HOLD_EXIT_SPEED, then the brake logic below takes over.
+      if self.inch:
+        if stopping or v_ego > p.LOW_SPEED_BRAKE_SPEED:
+          self.inch = False
+        elif accel >= p.INCH_LAUNCH_ACCEL:
+          # real launch: released at once, as from the hold (no re-latch of the hold at standstill)
+          self.inch = False
+          self.brake_mode = False
+        elif accel <= 0.0 and v_ego < p.STOP_HOLD_ENTER_SPEED:
+          # stopped again with no drive-off request: back to the hold, ramped in from the current request,
+          # or from the planner's request at once if that is real braking
+          self.inch = False
+          if accel <= p.BRAKE_ENTER_ACCEL or accel < self.accel - p.INCH_BRAKE_MARGIN:
+            self.accel = max(accel, p.STOP_HOLD_DECEL)
+          self.brake_mode = True
+          self.stop_hold = True
       if self.stop_hold:
-        if v_ego > p.STOP_HOLD_EXIT_SPEED or (not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL):
+        drive_off = not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL
+        if v_ego > p.STOP_HOLD_EXIT_SPEED or drive_off:
           self.stop_hold = False
-      elif (stopping or self.brake_mode) and v_ego < p.STOP_HOLD_ENTER_SPEED:
+          if drive_off and accel < p.INCH_LAUNCH_ACCEL and self.CP.carFingerprint in RAM_HD:
+            self.inch = True
+            self.inch_braking = True
+            self.inch_capped = False
+      elif (stopping or self.brake_mode) and v_ego < p.STOP_HOLD_ENTER_SPEED and not self.inch:
         self.stop_hold = True
       # Below LOW_SPEED_BRAKE_SPEED, once the friction brake is on, the -0.3 coast exit does not apply:
       # the engine idles at about +50 Nm there and cannot slow the truck, so releasing the brake lets
@@ -292,11 +346,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       elif stopping:
         accel = min(accel, p.STOPPING_BRAKE_ACCEL)
         braking = True
+      elif self.inch:
+        accel, braking = self._inch_brake(accel, v_ego)
       elif self.brake_mode:
         braking = accel < (p.STOP_HOLD_RELEASE_ACCEL if low_speed else p.BRAKE_EXIT_ACCEL)
       else:
         braking = accel <= p.BRAKE_ENTER_ACCEL
-      if braking and low_speed and not self.stop_hold:
+      if braking and low_speed and not self.stop_hold and not self.inch:
         # While rolling, the brake request follows the planner but never eases toward 0: at least
         # LOW_SPEED_BRAKE_DECEL so the pressure does not go to 0 before the stop. No step to the hold.
         accel = min(accel, p.LOW_SPEED_BRAKE_DECEL)
