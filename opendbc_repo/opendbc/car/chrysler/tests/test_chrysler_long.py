@@ -375,7 +375,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     """Run n_apply controller frames, return (DECEL_REQ, ACC_DECEL m/s^2, torque Nm) per DAS_3 frame sent."""
     out = []
     for _ in range(n_apply):
-      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      _, sends = CI.apply(CC.as_reader(), getattr(self, "cc_sp", None) or structs.CarControlSP(), 0)
       for addr, dat, _bus in sends:
         if addr == 0x1F4:
           raw_decel = ((dat[2] & 0x0F) << 8) | dat[3]
@@ -1129,7 +1129,16 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 6)}, {0})
 
   # Ram HD inch mode (INCH_* in values.py)
-  def _held_ci(self, candidate=CAR.RAM_HD_5TH_GEN):
+  def _lead(self, status=True, a_lead=0.0):
+    self.cc_sp = structs.CarControlSP()
+    self.cc_sp.leadOne.status = status
+    self.cc_sp.leadOne.aLeadK = a_lead
+    self.cc_sp.leadOne.dRel = 8.0
+    return self.cc_sp
+
+  def _held_ci(self, candidate=CAR.RAM_HD_5TH_GEN, lead=True, a_lead=0.0):
+    # stopped behind a lead (creeping lead by default: aLeadK 0)
+    self._lead(lead, a_lead)
     CP, CP_SP = _params(candidate, alpha_long=True)
     CI = CarInterface(CP, CP_SP)
     CI.update([])
@@ -1335,6 +1344,104 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertTrue(CI.CC.stop_hold)
     self.assertAlmostEqual(seq[-1][1], p.STOP_HOLD_DECEL, delta=0.005)
     self.assertTrue(all(abs(b - a) <= p.STOP_HOLD_JERK * 0.02 + 0.01 for a, b in zip([f[1] for f in seq], [f[1] for f in seq][1:], strict=False)))
+
+  def _assert_released_like_today(self, seq):
+    self.assertEqual({f[0] for f in seq}, {0})
+    base0 = torque_base(0.0)
+    self.assertEqual([f[2] for f in seq][:2], [base0 + 5.0, base0 + 10.0])
+
+  def test_inch_lead_launch_constants(self):
+    p = CarControllerParams
+    self.assertAlmostEqual(p.INCH_LEAD_LAUNCH_ACCEL, 0.25)
+    self.assertAlmostEqual(p.INCH_LEAD_LAUNCH_TIME, 0.1)
+
+  def test_inch_lead_already_launching_releases_like_today(self):
+    # route 22 16:41:58: the lead was at +0.47 m/s^2 when the request reached +0.1
+    CI, CC = self._held_ci(a_lead=0.47)
+    for a in (0.1, 0.15, 0.29):
+      CI, CC = self._held_ci(a_lead=0.47)
+      CC.actuators.accel = a
+      seq = self._brake_frames(CI, CC, 8)
+      self.assertFalse(CI.CC.inch, a)
+      self._assert_released_like_today(seq)
+
+  def test_inch_no_lead_releases_like_today(self):
+    CI, CC = self._held_ci(lead=False)
+    CC.actuators.accel = 0.12
+    seq = self._brake_frames(CI, CC, 8)
+    self.assertFalse(CI.CC.inch)
+    self._assert_released_like_today(seq)
+
+  def test_inch_lead_launch_mid_ease_off_exits_fast(self):
+    p = CarControllerParams
+    # route 22 16:47:37: request flat near +0.1, the lead's accel rises past +0.25 about 0.5 s in
+    CI, CC = self._held_ci(a_lead=0.1)
+    CC.actuators.accel = 0.12
+    seq = self._brake_frames(CI, CC, 50)
+    self.assertTrue(CI.CC.inch)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.cc_sp.leadOne.aLeadK = 0.3
+    seq = self._brake_frames(CI, CC, 20)
+    on = [f[0] for f in seq]
+    # released after INCH_LEAD_LAUNCH_TIME (0.1 s = 5 DAS_3 frames), not before
+    self.assertEqual(on[:4], [1, 1, 1, 1])
+    self.assertEqual(set(on[int(p.INCH_LEAD_LAUNCH_TIME / 0.02) + 1:]), {0})
+    self.assertFalse(CI.CC.inch)
+    self.assertFalse(CI.CC.stop_hold)
+    # and stays released while the request stays small (normal low-speed logic, as today)
+    self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 50)}, {0})
+
+  def test_inch_lead_launch_while_creeping_exits(self):
+    CI, CC = self._inching_ci(0.8)
+    self.cc_sp.leadOne.aLeadK = 0.4
+    self._brake_frames(CI, CC, 12)
+    self.assertFalse(CI.CC.inch)
+    # no cap brake any more
+    CI.CS.out.vEgo = 1.5
+    self.assertEqual({f[0] for f in self._brake_frames(CI, CC, 20)}, {0})
+
+  def test_inch_request_ramp_exits_at_launch_threshold(self):
+    p = CarControllerParams
+    # a launch ramp with no lead cue: +0.11 rising at 0.6 m/s^3 leaves at +0.3, about 0.32 s in
+    CI, CC = self._held_ci()
+    frames = []
+    for k in range(60):
+      CC.actuators.accel = 0.11 + 0.6 * 0.01 * k
+      frames += [(k, f[0]) for f in self._brake_frames(CI, CC, 1)]
+    k_rel = next(k for k, b in frames if b == 0)
+    self.assertAlmostEqual(k_rel * 0.01, (p.INCH_LAUNCH_ACCEL - 0.11) / 0.6, delta=0.03)
+    self.assertFalse(CI.CC.inch)
+
+  def test_inch_flat_creep_stays_in_inch_mode(self):
+    p = CarControllerParams
+    # route 22 16:46:37: request +0.10 rising ~0.1 m/s^3, lead accel at most +0.15: the full 2 s ease-off
+    CI, CC = self._held_ci(a_lead=0.0)
+    seq = []
+    for k in range(220):
+      CC.actuators.accel = 0.10 + 0.1 * 0.01 * min(k, 80)
+      self.cc_sp.leadOne.aLeadK = 0.15 * np.sin(k * 0.05) ** 2
+      seq += self._brake_frames(CI, CC, 1)
+    on = [f for f in seq if f[0] == 1]
+    self.assertAlmostEqual(len(on) * 0.02, p.INCH_RAMP_TIME, delta=0.04)
+    self.assertTrue(CI.CC.inch)
+
+  def test_inch_lead_accel_noise_does_not_trigger(self):
+    p = CarControllerParams
+    # single radarState spikes (20 Hz: 5 controller frames = 0.05 s) above the threshold, every 0.3 s
+    CI, CC = self._held_ci(a_lead=0.0)
+    CC.actuators.accel = 0.12
+    seq = []
+    for k in range(220):
+      self.cc_sp.leadOne.aLeadK = 0.6 if (k % 30) < 5 else 0.05
+      seq += self._brake_frames(CI, CC, 1)
+    self.assertTrue(CI.CC.inch)
+    on = [f for f in seq if f[0] == 1]
+    self.assertAlmostEqual(len(on) * 0.02, p.INCH_RAMP_TIME, delta=0.04)
+    # a lead flicker (status dropping) does not count as a launch either
+    CI, CC = self._inching_ci(0.5)
+    self.cc_sp.leadOne.status = False
+    self._brake_frames(CI, CC, 20)
+    self.assertTrue(CI.CC.inch)
 
   def _cc_at(self, CI, CC, v, accel, state=LongCtrlState.pid, n=50):
     CI.CS.out.vEgo = float(v)
