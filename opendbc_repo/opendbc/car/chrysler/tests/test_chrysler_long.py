@@ -1983,3 +1983,103 @@ class TestChryslerCreepGovernor(unittest.TestCase):
       for f in seq:
         self.assertGreaterEqual(f[1], -3.5)
     self.assertLess(v, 1.2)  # the governor kept the toy plant near the cap
+
+
+class TestChryslerDas4Icon(unittest.TestCase):
+  """Ram HD DAS_4 (0x1F5) cluster ACC icon: byte 5 low nibble 1 off / 2+i ready / 8+i engaged, i from the personality."""
+  BARS_TO_I = {1: 0, 2: 1, 3: 3}  # aggressive 1 bar, standard 2 bars, relaxed 4 bars
+
+  def _pack(self, *args, **kwargs):
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    addr, dat, bus = chryslercan.create_das_4(packer, *args, **kwargs)
+    self.assertEqual((addr, bus), (0x1F5, 0))
+    return dat
+
+  def test_create_das_4_states_and_personalities(self):
+    for bars, i in self.BARS_TO_I.items():
+      for engaged, ready, acc_state, nibble in ((True, True, 4, 8 + i), (False, True, 3, 2 + i), (False, False, 0, 1)):
+        with self.subTest(bars=bars, engaged=engaged, ready=ready):
+          icon = chryslercan.das_4_icon(engaged, ready, bars)
+          self.assertEqual(icon, nibble)
+          dat = self._pack(acc_state, 89 / 3.6, icon)
+          self.assertEqual(dat[5], 0x80 | nibble)  # FCW_BRAKE_DISABLED (0x80) + icon
+          self.assertEqual(dat[7], 0xFE)  # no lead distance, as the DASM sends it
+          self.assertEqual(dat[4], acc_state << 4)
+          self.assertEqual((dat[0], dat[3], dat[6]), (0, 0, 0))
+          self.assertEqual((dat[1], dat[2]), (89, 55))
+    # three bars (i = 2: nibbles 4 ready, 10 engaged) is never produced
+    produced = {chryslercan.das_4_icon(e, r, b) for e in (True, False) for r in (True, False) for b in range(6)}
+    self.assertEqual(produced, {1, 2, 3, 5, 8, 9, 11})
+
+  def test_bars_out_of_range_are_clipped(self):
+    self.assertEqual(chryslercan.das_4_icon(True, True, 0), 8)   # unset -> 1 bar
+    self.assertEqual(chryslercan.das_4_icon(True, True, 4), 11)  # -> 4 bars
+    self.assertEqual(chryslercan.das_4_icon(False, True, 7), 5)
+
+  def test_without_icon_the_frame_is_unchanged(self):
+    dat = self._pack(4, 89 / 3.6)
+    self.assertEqual(dat[5], 0x80)
+    self.assertEqual(dat[7], 0x00)
+
+  def _das4_from_controller(self, candidate, setup, n=20):
+    CP, CP_SP = _params(candidate, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CI.CS.out.vEgo = 10.0
+    CC = structs.CarControl()
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.hudControl.setSpeed = 89 / 3.6
+    setup(CI, CC)
+    frames = []
+    for _ in range(n):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      frames += [bytes(d) for a, d, b in sends if a in (0x1F5, 0xE8) and b == 0]
+    self.assertTrue(frames)
+    return frames[-1]
+
+  def test_controller_sends_the_icon_on_ram_hd_long(self):
+    def engaged(CI, CC):
+      CC.enabled = CC.longActive = True
+
+    def enabled_not_long(CI, CC):
+      CC.enabled = True
+
+    def main_on_only(CI, CC):
+      CI.CS.stock_acc_available = True
+
+    def off(CI, CC):
+      pass
+
+    for bars, i in self.BARS_TO_I.items():
+      for setup, nibble, acc_state in ((engaged, 8 + i, 4), (enabled_not_long, 2 + i, 3), (main_on_only, 2 + i, 3), (off, 1, 0)):
+        with self.subTest(bars=bars, state=setup.__name__):
+          def s(CI, CC, setup=setup, bars=bars):
+            setup(CI, CC)
+            CC.hudControl.leadDistanceBars = bars
+          dat = self._das4_from_controller(CAR.RAM_HD_5TH_GEN, s)
+          self.assertEqual(dat[5], 0x80 | nibble)
+          self.assertEqual(dat[4], acc_state << 4)
+          self.assertEqual(dat[7], 0xFE)
+
+  def test_other_cars_unchanged(self):
+    # Ram 1500 openpilot long: byte 5 stays 0x80, byte 7 0, ACC_STATE 3 only when enabled (as before).
+    def main_on_only(CI, CC):
+      CI.CS.stock_acc_available = True
+      CC.hudControl.leadDistanceBars = 3
+    dat = self._das4_from_controller(CAR.RAM_1500_5TH_GEN, main_on_only)
+    self.assertEqual((dat[4], dat[5], dat[7]), (0x00, 0x80, 0x00))
+
+    def engaged(CI, CC):
+      CC.enabled = CC.longActive = True
+      CC.hudControl.leadDistanceBars = 3
+    dat = self._das4_from_controller(CAR.RAM_1500_5TH_GEN, engaged)
+    self.assertEqual((dat[4], dat[5], dat[7]), (0x40, 0x80, 0x00))
+    # stock longitudinal Ram HD: no DAS_4 at all
+    CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CC = structs.CarControl()
+    CC.enabled = True
+    for _ in range(20):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      self.assertFalse(any(a == 0x1F5 for a, _, _ in sends))

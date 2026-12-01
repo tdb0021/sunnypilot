@@ -97,6 +97,7 @@ BO_ 501 DAS_4: 8 XXX
  SG_ ACC_SET_SPEED_MPH : 23|8@0+ (1,0) [0|3] "mph" XXX
  SG_ ACC_DISTANCE_CONFIG_1 : 1|2@0+ (1,0) [0|3] "" XXX
  SG_ ACC_DISTANCE_CONFIG_2 : 41|2@0+ (1,0) [0|3] "" XXX
+ SG_ ACC_HUD_MODE : 43|2@0+ (1,0) [0|3] "" XXX
  SG_ SPEED_DIGITAL : 63|8@0+ (1,0) [0|255] "mph" XXX
  SG_ ACC_STATE : 38|3@0+ (1,0) [0|7] "" XXX
  SG_ FCW_OFF : 25|2@0+ (1,0) [0|3] "" XXX

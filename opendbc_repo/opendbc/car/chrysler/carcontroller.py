@@ -454,11 +454,18 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # DAS_4 was ~17 Hz in the log. 10 Hz is enough for the set-speed display.
     if self.frame % 10 == 0:
       # 2020 HD ACC_STATE: 0 off, 3 available, 4 engaged.
-      if active:
+      icon = None
+      if self.CP.carFingerprint in RAM_HD:
+        # Ram HD (openpilot long only, this path): the cluster ACC icon. Ready = ACC main on (as stock) or openpilot
+        # enabled; ACC_STATE follows the icon.
+        ready = CC.enabled or CS.stock_acc_available
+        icon = chryslercan.das_4_icon(active, ready, CC.hudControl.leadDistanceBars)
+        acc_state = 4 if active else (3 if ready else 0)
+      elif active:
         acc_state = 4
       elif CC.enabled:
         acc_state = 3
       else:
         acc_state = 0
-      sends.append(chryslercan.create_das_4(self.packer, acc_state, CC.hudControl.setSpeed))
+      sends.append(chryslercan.create_das_4(self.packer, acc_state, CC.hudControl.setSpeed, icon))
     return sends

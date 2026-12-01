@@ -297,6 +297,9 @@ class ChryslerLongitudinalSafetyBase:
       "ACC_STATE": acc_state,
       "ACC_SET_SPEED_KPH": set_speed_kph,
     }
+    if getattr(self, "RAM_HD_ICON", False):
+      icon = {4: 8, 3: 2}.get(acc_state, 1)  # Ram HD needs a cluster icon nibble (byte 5 low nibble)
+      values.update({"ACC_HUD_MODE": icon >> 2, "ACC_DISTANCE_CONFIG_2": icon & 3})
     return self.packer.make_can_msg_safety("DAS_4", self.LONG_BUS, values)
 
   def test_torque_limits(self):
@@ -500,6 +503,27 @@ class ChryslerLongitudinalSafetyBase:
     self.assertFalse(self._tx(self._das4_msg(1, acc_state=4, set_speed_kph=89)))
     self.assertFalse(self._tx(self._das4_msg(0, acc_state=4, fcw_disabled=0)))
 
+  RAM_HD_ICON = False  # Ram HD: DAS_4 byte 5 low nibble carries the cluster ACC icon
+
+  def test_das4_byte5_icon(self):
+    # Every byte 5 value, engaged and ready frames. Ram HD: upper nibble 0x8 (FCW_BRAKE_DISABLED) and icon nibble
+    # 1 (off), 2-5 (ready) or 8-11 (engaged, no lead). 0 (the old value), 6-7 and the lead icons 12-15 are blocked.
+    # Every other platform keeps byte 5 == 0x80.
+    self.safety.set_controls_allowed(True)
+    for acc_state in (0, 3, 4):
+      addr, dat, bus = self.packer.make_can_msg("DAS_4", self.LONG_BUS, {"FCW_BRAKE_DISABLED": 1, "ACC_STATE": acc_state,
+                                                                         "ACC_SET_SPEED_KPH": 89, "ACC_SET_SPEED_MPH": 55})
+      for b5 in range(256):
+        with self.subTest(acc_state=acc_state, b5=hex(b5)):
+          frame = bytearray(dat)
+          frame[5] = b5
+          frame[7] = 0xFE
+          if self.RAM_HD_ICON:
+            want = (b5 >> 4) == 0x8 and ((1 <= (b5 & 0xF) <= 5) or (8 <= (b5 & 0xF) <= 11))
+          else:
+            want = b5 == 0x80
+          self.assertEqual(self._tx(libsafety_py.make_CANPacket(addr, bus, bytes(frame))), want)
+
   def test_unvalidated_das3_bits_rejected(self):
     self.safety.set_controls_allowed(True)
     for extra in ({"ACC_BRK_PREP": 1}, {"COLLISION_BRK_PREP": 1}, {"GR_MAX_REQ": 1},
@@ -534,6 +558,7 @@ class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
   FWD_BLACKLISTED_ADDRS = {0: [0x23A], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_HD | ChryslerSafetyFlags.LONG
   FILTER_ACTIVE = True
+  RAM_HD_ICON = True
   # (740 + 500) / 0.25 = 4960. Pacifica and Ram 1500 stay at 500 Nm.
   MAX_ENGINE_TORQUE = 740.0
 

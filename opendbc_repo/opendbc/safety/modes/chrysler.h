@@ -323,7 +323,14 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     violation |= msg->data[0] != 0U;
     violation |= msg->data[3] != 0U;
     violation |= (msg->data[4] != 0x00U) && (msg->data[4] != 0x30U) && (msg->data[4] != 0x40U);
-    violation |= msg->data[5] != 0x80U;
+    if (chrysler_platform == CHRYSLER_RAM_HD) {
+      // Ram HD: byte 5 low nibble is the cluster ACC icon, as the DASM sends it: 1 off, 2-5 ready, 8-11 engaged.
+      const uint8_t icon = msg->data[5] & 0x0FU;
+      violation |= (msg->data[5] & 0xF0U) != 0x80U;
+      violation |= !(((icon >= 1U) && (icon <= 5U)) || ((icon >= 8U) && (icon <= 11U)));
+    } else {
+      violation |= msg->data[5] != 0x80U;
+    }
     violation |= msg->data[6] != 0U;
     if (violation) {
       tx = false;

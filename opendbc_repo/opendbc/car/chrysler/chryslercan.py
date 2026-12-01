@@ -97,7 +97,7 @@ def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fu
   return packer.make_can_msg("DAS_3", 0, values)
 
 
-def create_das_4(packer, acc_state, set_speed):
+def create_das_4(packer, acc_state, set_speed, icon=None):
   # Cluster set speed lives here. On the 2020 HD, ACC_STATE is 0 off, 3 available, 4 engaged.
   # FCW_BRAKE_DISABLED is 1 in every logged frame. FCW_BRAKE_ENABLED stays 0.
   values = {
@@ -107,7 +107,25 @@ def create_das_4(packer, acc_state, set_speed):
     "FCW_BRAKE_ENABLED": 0,
     "FCW_BRAKE_DISABLED": 1,
   }
+  if icon is not None:
+    # Ram HD cluster ACC icon (byte 5 low nibble = ACC_HUD_MODE << 2 | ACC_DISTANCE_CONFIG_2), as the DASM sends it:
+    # 1 off, 2 + i ready, 8 + i engaged without a lead (i = distance index 0-3). Byte 7 (SPEED_DIGITAL) is the lead
+    # distance in m; the DASM sends 0xFE with no lead shown.
+    values["ACC_HUD_MODE"] = icon >> 2
+    values["ACC_DISTANCE_CONFIG_2"] = icon & 0x3
+    values["SPEED_DIGITAL"] = 0xFE
   return packer.make_can_msg("DAS_4", 0, values)
+
+
+def das_4_icon(engaged, ready, lead_distance_bars):
+  """Ram HD DAS_4 byte 5 low nibble. openpilot personality bars 1/2/3 (aggressive/standard/relaxed) show 1/2/4
+  bars: distance index i = 0/1/3 (index 2, three bars, is never shown)."""
+  i = {1: 0, 2: 1, 3: 3}[min(max(int(lead_distance_bars), 1), 3)]
+  if engaged:
+    return 8 + i
+  if ready:
+    return 2 + i
+  return 1
 
 
 def create_das_5(packer, vehicle_speed):
