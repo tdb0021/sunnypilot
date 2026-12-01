@@ -191,25 +191,6 @@ class CarControllerParams:
   STOP_HOLD_RELEASE_ACCEL = 0.1  # m/s^2
   # The hold decel ramps in no faster than this (from -0.3 to -1.2 in about 1.8 s) once stopped.
   STOP_HOLD_JERK = 0.5  # m/s^3
-  # Ram HD inch mode (stop and go). A drive-off request from the hold that is at least STOP_HOLD_RELEASE_ACCEL
-  # but below INCH_LAUNCH_ACCEL eases the brake off instead of dropping it: ACC_DECEL ramps from the hold toward
-  # INCH_HOLD_DECEL at INCH_RAMP_RATE (-1.2 -> -0.1 in INCH_RAMP_TIME), then the request is released and the truck
-  # idles forward. Route 22 (16:46:37, 16:51:38): the full release let idle creep (+0.5..0.6 m/s^2) run the truck
-  # to 4.5 mph with 8..13 m/s^3 of jerk before the brake came back at -0.7. A request at or above
-  # INCH_LAUNCH_ACCEL is a real launch and releases exactly as before.
-  INCH_LAUNCH_ACCEL = 0.3  # m/s^2
-  # Ease-off endpoint, the one tunable: the lightest brake request before release.
-  INCH_HOLD_DECEL = -0.1  # m/s^2
-  INCH_RAMP_TIME = 2.0  # s, ease-off from the hold, and the same rate for the ease-on
-  INCH_RAMP_RATE = (INCH_HOLD_DECEL - STOP_HOLD_DECEL) / INCH_RAMP_TIME  # m/s^3, 0.55
-  # While inching, the light brake comes back on (from INCH_HOLD_DECEL, ramped at INCH_RAMP_RATE) at this speed
-  # (2 mph) and lets go again once the truck is INCH_CAP_HYST below it. ESP tracks the decel request at low speed.
-  INCH_SPEED_CAP = 0.894  # m/s
-  INCH_CAP_HYST = 0.2  # m/s
-  # A planner decel request deeper than what the ramp gives by more than this, or at/below BRAKE_ENTER_ACCEL,
-  # skips the ramp and is applied at once. Stopping (LongControlState.stopping) also leaves inch mode at once.
-  INCH_BRAKE_MARGIN = 0.3  # m/s^2
-  # Inch mode ends above LOW_SPEED_BRAKE_SPEED (5 mph), on a real launch, stopping, disengage, gas or brake pedal.
 
   # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
   # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes
