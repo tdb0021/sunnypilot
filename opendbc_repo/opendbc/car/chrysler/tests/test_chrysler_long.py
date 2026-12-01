@@ -1629,3 +1629,357 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
         CI.update([(0, [p.make_can_msg("CRUISE_BUTTONS", 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
         _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
         self.assertFalse(any(msg[2] == 2 and len(msg[1]) == 3 and msg[1][0] == 0 for msg in sends), candidate)
+
+
+class TestChryslerCreepGovernor(unittest.TestCase):
+  """Ram HD creep governor (CREEP_GOV_* and LEAD_LAUNCH_* in values.py)."""
+  STEP = CarControllerParams.CREEP_GOV_RATE * 0.02 + 0.006  # per DAS_3 frame (50 Hz), plus one raw step
+
+  def _ci(self, candidate=CAR.RAM_HD_5TH_GEN, vego=0.0):
+    CP, CP_SP = _params(candidate, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CI.CS.out.vEgo = vego
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.stopping
+    CC.actuators.accel = -0.5
+    return CI, CC
+
+  def _lead(self, status=True, a_lead=0.0, d_rel=8.0):
+    self.cc_sp = structs.CarControlSP()
+    self.cc_sp.leadOne.status = status
+    self.cc_sp.leadOne.aLeadK = a_lead
+    self.cc_sp.leadOne.dRel = d_rel
+    return self.cc_sp
+
+  def _frames(self, CI, CC, n_apply):
+    """Run n_apply frames; (DECEL_REQ, ACC_DECEL m/s^2, torque Nm) per DAS_3 sent. Checks the panda brake rules."""
+    out = []
+    for _ in range(n_apply):
+      _, sends = CI.apply(CC.as_reader(), self.cc_sp, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4:
+          raw_decel = ((dat[2] & 0x0F) << 8) | dat[3]
+          raw_trq = ((dat[0] & 0x1F) << 8) | dat[1]
+          f = ((dat[4] >> 4) & 0x7, raw_decel * 0.004885 - 16.0, raw_trq * 0.25 - 500.0)
+          if f[0]:
+            # panda: never positive torque with ACC_DECEL active; ACC_DECEL within 2559..3275 (-3.5..0)
+            self.assertLessEqual(f[2], 0.0)
+            self.assertTrue(2559 <= raw_decel <= 3275, raw_decel)
+          else:
+            self.assertEqual(raw_decel, 4093)
+          out.append(f)
+    return out
+
+  def _held(self, candidate=CAR.RAM_HD_5TH_GEN, lead=True, a_lead=0.0, d_rel=8.0):
+    """Stopped and holding at -1.2 behind a lead, LongControl back to pid with no go request yet."""
+    self._lead(lead, a_lead, d_rel)
+    CI, CC = self._ci(candidate)
+    CI.CS.out.standstill = True
+    self._frames(CI, CC, 300)
+    self.assertTrue(CI.CC.stop_hold)
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = 0.0
+    self._frames(CI, CC, 2)
+    return CI, CC
+
+  def _governing(self, d_gain=1.0, v=0.0, accel=0.12, n=100):
+    """Governor running with the lead d_gain m further away than at the stop, rolling at v."""
+    CI, CC = self._held()
+    CC.actuators.accel = accel
+    self._frames(CI, CC, 1)  # drive-off from standstill
+    self.cc_sp.leadOne.dRel = 8.0 + d_gain
+    CI.CS.out.vEgo = v
+    CI.CS.out.standstill = v == 0.0
+    self._frames(CI, CC, n)
+    self.assertTrue(CI.CC.gov)
+    return CI, CC
+
+  def _assert_released_like_today(self, seq):
+    self.assertEqual({f[0] for f in seq}, {0})
+    base0 = torque_base(0.0)
+    self.assertEqual([f[2] for f in seq][:2], [base0 + 5.0, base0 + 10.0])
+
+  def test_constants(self):
+    p = CarControllerParams
+    self.assertEqual((p.CREEP_GOV_START_DECEL, p.CREEP_GOV_RATE, p.CREEP_GOV_K, p.CREEP_GOV_SLOPE), (-0.3, 0.55, 1.0, 0.3))
+    self.assertAlmostEqual(p.CREEP_GOV_VMIN * 2.23694, 0.5, delta=0.01)
+    self.assertAlmostEqual(p.CREEP_GOV_VMAX * 2.23694, 1.7, delta=0.01)
+    self.assertEqual((p.CREEP_GOV_REF_TIME, p.CREEP_GOV_GAP_TAU, p.CREEP_GOV_STILL_TIME, p.CREEP_GOV_NEAR_ZERO), (2.0, 0.4, 0.5, -0.02))
+    self.assertAlmostEqual(p.CREEP_GOV_REAPPLY_SPEED * 2.23694, 0.7, delta=0.01)
+    self.assertEqual((p.LEAD_LAUNCH_ACCEL, p.LEAD_LAUNCH_TIME, p.CREEP_GOV_BRAKE_MARGIN), (0.25, 0.1, 0.3))
+    self.assertEqual(p.STOP_HOLD_DECEL, -1.2)
+
+  def test_hold_is_unchanged_until_drive_off(self):
+    CI, CC = self._held()
+    seq = self._frames(CI, CC, 50)
+    self.assertTrue(all(f[0] == 1 and abs(f[1] - CarControllerParams.STOP_HOLD_DECEL) < 0.005 for f in seq))
+    self.assertFalse(CI.CC.gov)
+
+  def test_drive_off_steps_to_minus_0_3_then_ramps_to_0_with_brake_on(self):
+    p = CarControllerParams
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    seq = self._frames(CI, CC, 54)  # 0.54 s: still ramping, before the 0.5 s no-motion fallback can fire
+    self.assertTrue(CI.CC.gov)
+    self.assertFalse(CI.CC.stop_hold)
+    d = [f[1] for f in seq]
+    self.assertAlmostEqual(d[0], p.CREEP_GOV_START_DECEL, delta=0.015)
+    self.assertTrue(all(f[0] == 1 and f[2] == p.BRAKE_TORQUE for f in seq))
+    self.assertTrue(all(0.0 <= b - a <= self.STEP for a, b in zip(d, d[1:], strict=False)))
+    # 0.3 / 0.55 = 0.55 s to ~0
+    self.assertAlmostEqual(d[-1], -0.3 + 0.55 * 0.54, delta=0.015)
+
+  def test_ride_law_k_times_cap_error_clipped(self):
+    p = CarControllerParams
+    # (gap gained m, vEgo m/s) -> clip(K * (v_cap - v), -1.2, 0), v_cap = clip(0.3 * gain, 0.224, 0.76)
+    for gain, v in ((1.0, 0.5), (2.0, 0.4), (4.0, 1.0), (-1.0, 0.5), (0.0, 1.4), (0.0, 2.0), (2.0, 0.3)):
+      with self.subTest(gain=gain, v=v):
+        CI, CC = self._governing(gain, v, n=400)
+        cap = min(max(0.3 * gain, p.CREEP_GOV_VMIN), p.CREEP_GOV_VMAX)
+        want = min(max(1.0 * (cap - v), -1.2), 0.0)
+        seq = self._frames(CI, CC, 10)
+        if want < -0.005:
+          self.assertEqual({f[0] for f in seq}, {1})
+          self.assertAlmostEqual(seq[-1][1], want, delta=0.006)
+        self.assertTrue(all(f[2] <= 0.0 for f in seq if f[0]))
+
+  def test_ride_is_rate_limited_both_ways(self):
+    CI, CC = self._governing(1.0, 0.25, n=200)  # cap 0.3: ~0 request
+    CI.CS.out.vEgo = 1.5  # far over the cap: target -1.2
+    d = [f[1] for f in self._frames(CI, CC, 300)]
+    self.assertTrue(all(abs(b - a) <= self.STEP for a, b in zip(d, d[1:], strict=False)))
+    self.assertAlmostEqual(d[-1], -1.2, delta=0.006)
+    n = next(i for i, x in enumerate(d) if x <= -1.19)
+    self.assertAlmostEqual(n * 0.02, 1.2 / 0.55, delta=0.1)
+    CI.CS.out.vEgo = 0.25  # back under the cap: eases off at the same rate, never a drop
+    d = [f[1] for f in self._frames(CI, CC, 50)]
+    self.assertTrue(all(0.0 <= b - a <= self.STEP for a, b in zip(d, d[1:], strict=False)))
+
+  def test_reference_gap_is_the_mean_of_the_last_2_s_of_the_hold(self):
+    CI, CC = self._held(d_rel=12.0)
+    self._frames(CI, CC, 300)
+    self.cc_sp.leadOne.dRel = 8.0
+    self._frames(CI, CC, 100)  # last 1 s at 8, the 1 s before at 12
+    CC.actuators.accel = 0.12
+    self._frames(CI, CC, 1)
+    self.assertTrue(CI.CC.gov)
+    self.assertAlmostEqual(CI.CC.gov_ref, 10.0, delta=0.05)
+
+  def test_gap_is_low_passed_with_0_4_s(self):
+    CI, CC = self._governing(0.0, 0.0, n=1)
+    self.cc_sp.leadOne.dRel = 9.0
+    self._frames(CI, CC, 40)
+    self.assertAlmostEqual(CI.CC.gap_filt, 8.0 + (1 - np.exp(-1.0)), delta=0.02)
+
+  def test_cap_floor_and_max(self):
+    p = CarControllerParams
+    CI, CC = self._governing(-3.0, 0.0, n=1)
+    self.assertAlmostEqual(CI.CC._gov_cap()[1], p.CREEP_GOV_VMIN)
+    self.cc_sp.leadOne.dRel = 8.0 + 5.0
+    self._frames(CI, CC, 300)
+    self.assertTrue(CI.CC.gov)
+    self.assertAlmostEqual(CI.CC._gov_cap()[1], p.CREEP_GOV_VMAX)
+
+  def test_fallback_releases_when_the_truck_does_not_move(self):
+    p = CarControllerParams
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    seq = self._frames(CI, CC, 200)
+    on = [f[0] for f in seq]
+    k_off = on.index(0)
+    k_zero = next(i for i, f in enumerate(seq) if f[1] >= p.CREEP_GOV_NEAR_ZERO)
+    self.assertAlmostEqual((k_off - k_zero) * 0.02, p.CREEP_GOV_STILL_TIME, delta=0.03)
+    self.assertEqual(set(on[k_off:]), {0})
+    self.assertTrue(CI.CC.gov and CI.CC.gov_released)
+    # released like the normal release: torque restarts at base(0) and rises 5 Nm per frame
+    base0 = torque_base(0.0)
+    self.assertEqual([f[2] for f in seq[k_off:k_off + 2]], [base0 + 5.0, base0 + 10.0])
+    # motion resets the timer: rolling at 0.1 m/s with a ~0 request does not release
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    CI.CS.out.vEgo = 0.1
+    self.assertEqual({f[0] for f in self._frames(CI, CC, 200)}, {1})
+    # the timer restarts after motion: 0.3 s still, 0.2 s rolling, 0.3 s still again -> no release
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    self._run_until_near_zero(CI, CC)
+    seq = self._frames(CI, CC, 30)
+    CI.CS.out.vEgo = 0.1
+    seq += self._frames(CI, CC, 20)
+    CI.CS.out.vEgo = 0.0
+    seq += self._frames(CI, CC, 30)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertEqual(self._frames(CI, CC, 30)[-1][0], 0)  # 0.6 s still: released
+
+  def _run_until_near_zero(self, CI, CC):
+    for _ in range(200):
+      if self._frames(CI, CC, 1) and CI.CC.accel >= CarControllerParams.CREEP_GOV_NEAR_ZERO:
+        return
+    self.fail("never reached ~0")
+
+  def test_fallback_reapplies_at_0_7_mph_near_the_cap(self):
+    p = CarControllerParams
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    self.cc_sp.leadOne.dRel = 9.0  # cap 0.3 m/s
+    self._frames(CI, CC, 200)
+    self.assertTrue(CI.CC.gov_released)
+    CI.CS.out.vEgo = 0.2
+    self.assertEqual({f[0] for f in self._frames(CI, CC, 20)}, {0})
+    CI.CS.out.vEgo = p.CREEP_GOV_REAPPLY_SPEED + 0.01
+    seq = self._frames(CI, CC, 40)
+    self.assertEqual({f[0] for f in seq}, {1})
+    self.assertTrue(all(f[2] == p.BRAKE_TORQUE for f in seq))
+    self.assertGreater(seq[0][1], -0.02)  # from ~0, rate-limited, no step
+    # under the cap by more than CREEP_GOV_RELEASE_MARGIN with the request back at ~0: released again
+    CI.CS.out.vEgo = 0.1
+    seq = self._frames(CI, CC, 60)
+    self.assertEqual(seq[-1][0], 0)
+    # the cap gates the re-apply: at 0.7 mph with a 1.7 mph cap the request stays off
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    self.cc_sp.leadOne.dRel = 13.0
+    self._frames(CI, CC, 200)
+    CI.CS.out.vEgo = p.CREEP_GOV_REAPPLY_SPEED + 0.01
+    self.assertEqual({f[0] for f in self._frames(CI, CC, 20)}, {0})
+
+  def test_restop_eases_back_to_the_hold_over_about_2_s(self):
+    p = CarControllerParams
+    CI, CC = self._governing(1.0, 0.3, n=200)
+    CC.actuators.longControlState = LongCtrlState.stopping
+    CC.actuators.accel = -0.1
+    seq = self._frames(CI, CC, 2)
+    self.assertFalse(CI.CC.gov)
+    self.assertAlmostEqual(seq[-1][1], p.LOW_SPEED_BRAKE_DECEL, delta=0.006)  # stopping applies at once (as before)
+    CI.CS.out.vEgo = 0.0
+    seq = self._frames(CI, CC, 300)
+    self.assertTrue(CI.CC.stop_hold)
+    d = [f[1] for f in seq]
+    n = next(i for i, x in enumerate(d) if x <= p.STOP_HOLD_DECEL + 0.005)
+    self.assertTrue(1.6 <= n * 0.02 <= 2.1, n)
+    self.assertTrue(all(abs(b - a) <= p.STOP_HOLD_JERK * 0.02 + 0.006 for a, b in zip(d, d[1:], strict=False)))
+
+  def test_lead_launch_at_drive_off_releases_like_today(self):
+    for a_lead in (0.25, 0.47):
+      CI, CC = self._held(a_lead=a_lead)
+      CC.actuators.accel = 0.12
+      seq = self._frames(CI, CC, 8)
+      self.assertFalse(CI.CC.gov)
+      self._assert_released_like_today(seq)
+
+  def test_lead_launch_while_governing_exits_after_0_1_s(self):
+    CI, CC = self._governing(0.5, 0.3, n=200)
+    self.cc_sp.leadOne.aLeadK = 0.3
+    on = [f[0] for f in self._frames(CI, CC, 20)]
+    self.assertEqual(on[:4], [1, 1, 1, 1])
+    self.assertEqual(set(on[6:]), {0})
+    self.assertFalse(CI.CC.gov)
+    # short lead accel spikes (< 0.1 s) do not count
+    CI, CC = self._governing(0.5, 0.3, n=200)
+    for k in range(200):
+      self.cc_sp.leadOne.aLeadK = 0.6 if k % 30 < 5 else 0.0
+      self._frames(CI, CC, 1)
+    self.assertTrue(CI.CC.gov)
+
+  def test_no_lead_or_not_ram_hd_releases_like_today(self):
+    CI, CC = self._held(lead=False)
+    CC.actuators.accel = 0.12
+    seq = self._frames(CI, CC, 8)
+    self.assertFalse(CI.CC.gov)
+    self._assert_released_like_today(seq)
+    CI, CC = self._held(candidate=CAR.RAM_1500_5TH_GEN)
+    CC.actuators.accel = 0.12
+    self._frames(CI, CC, 8)
+    self.assertFalse(CI.CC.gov)
+    self.assertFalse(CI.CC.brake_mode)
+
+  def test_lead_dropout_shorter_than_0_5_s_keeps_governing(self):
+    CI, CC = self._governing(1.0, 0.5, n=200)
+    self.cc_sp.leadOne.status = False
+    self._frames(CI, CC, 40)
+    self.assertTrue(CI.CC.gov)
+    self._frames(CI, CC, 12)
+    self.assertFalse(CI.CC.gov)
+    self.assertFalse(CI.CC.brake_mode)
+    # released as from the hold even with a small request (+0.05 is under the +0.1 drive-off threshold)
+    CI, CC = self._governing(1.0, 0.5, n=200)
+    CC.actuators.accel = 0.05
+    self.cc_sp.leadOne.status = False
+    self._frames(CI, CC, 52)
+    self.assertEqual({f[0] for f in self._frames(CI, CC, 20)}, {0})
+
+  def test_lead_far_away_releases(self):
+    # uncapped cap reaches 5 mph (2.24 m/s) at ~7.5 m gained: normal release
+    CI, CC = self._governing(7.0, 0.7, n=300)
+    self.cc_sp.leadOne.dRel = 8.0 + 8.0
+    self._frames(CI, CC, 100)
+    self.assertFalse(CI.CC.gov)
+    self.assertEqual({f[0] for f in self._frames(CI, CC, 10)}, {0})
+
+  def test_exits_on_speed_disengage_brake_gas_and_cancel(self):
+    p = CarControllerParams
+
+    def setters():
+      yield "speed", lambda CI, CC: setattr(CI.CS.out, "vEgo", p.LOW_SPEED_BRAKE_SPEED + 0.1)
+      yield "disengage", lambda CI, CC: setattr(CC, "longActive", False)
+      yield "brake", lambda CI, CC: setattr(CI.CS.out, "brakePressed", True)
+      yield "gas", lambda CI, CC: setattr(CI.CS.out, "gasPressed", True)
+      yield "cancel", lambda CI, CC: (setattr(CC, "enabled", False), setattr(CC, "longActive", False))
+
+    for name, change in setters():
+      with self.subTest(name):
+        CI, CC = self._governing(1.0, 0.5, n=200)
+        change(CI, CC)
+        self._frames(CI, CC, 4)
+        self.assertFalse(CI.CC.gov)
+        self.assertFalse(CI.CC.gov_released)
+        self.assertFalse(CI.CC.brake_mode and name != "speed")
+
+  def test_real_braking_applies_at_once(self):
+    p = CarControllerParams
+    for accel in (-0.75, -1.5):  # at or below BRAKE_ENTER_ACCEL
+      CI, CC = self._governing(1.0, 0.3, n=200)
+      CC.actuators.accel = accel
+      self.assertAlmostEqual(self._frames(CI, CC, 2)[-1][1], accel, delta=0.006)
+    # deeper than the governor's request by more than 0.3 (request ~0 here)
+    CI, CC = self._governing(1.0, 0.3, n=200)
+    CC.actuators.accel = -0.35
+    self.assertAlmostEqual(self._frames(CI, CC, 2)[-1][1], -0.35, delta=0.006)
+    # within 0.3: rate-limited
+    CI, CC = self._governing(1.0, 0.3, n=200)
+    CC.actuators.accel = -0.25
+    d = [f[1] for f in self._frames(CI, CC, 20)]
+    self.assertGreater(d[0], -0.03)
+    self.assertTrue(all(abs(b - a) <= self.STEP for a, b in zip(d, d[1:], strict=False)))
+    # while released by the fallback, a real brake request re-applies at once
+    CI, CC = self._held()
+    CC.actuators.accel = 0.12
+    self._frames(CI, CC, 200)
+    self.assertTrue(CI.CC.gov_released)
+    CC.actuators.accel = -0.8
+    seq = self._frames(CI, CC, 2)
+    self.assertEqual(seq[-1][0], 1)
+    self.assertAlmostEqual(seq[-1][1], -0.8, delta=0.006)
+    self.assertEqual(seq[-1][2], p.BRAKE_TORQUE)
+
+  def test_torque_never_positive_with_the_brake_request_in_a_creep_sequence(self):
+    # stop, creep behind a slow lead with jittery speed and lead data, re-stop, creep again (panda rules
+    # are checked on every frame in _frames)
+    CI, CC = self._held()
+    rng = np.random.default_rng(0)
+    CC.actuators.accel = 0.15
+    gap, v = 8.0, 0.0
+    for k in range(3000):
+      lead_v = 0.6 if k < 1500 else 0.2
+      gap += (lead_v - v) * 0.01
+      v = max(0.0, v + (0.5 + (CI.CC.accel if CI.CC.brake_mode else 0.0)) * 0.01)
+      CI.CS.out.vEgo = float(v + rng.normal(0, 0.02)) if v > 0.05 else v
+      self.cc_sp.leadOne.dRel = float(gap + rng.normal(0, 0.1))
+      self.cc_sp.leadOne.aLeadK = float(rng.normal(0, 0.05))
+      seq = self._frames(CI, CC, 1)
+      for f in seq:
+        self.assertGreaterEqual(f[1], -3.5)
+    self.assertLess(v, 1.2)  # the governor kept the toy plant near the cap

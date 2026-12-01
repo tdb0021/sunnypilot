@@ -191,6 +191,44 @@ class CarControllerParams:
   STOP_HOLD_RELEASE_ACCEL = 0.1  # m/s^2
   # The hold decel ramps in no faster than this (from -0.3 to -1.2 in about 1.8 s) once stopped.
   STOP_HOLD_JERK = 0.5  # m/s^3
+  # Ram HD creep governor (stop and go, behind a lead). A drive-off request from the hold that is not a real
+  # launch keeps the friction brake request on and lets the ESP govern the creep, instead of dropping the
+  # brake and letting idle creep (+0.5 m/s^2, route 23) run the truck to ~4.5 mph (route 22 16:46:37, 16:51:38).
+  # ACC_DECEL steps from the hold to CREEP_GOV_START_DECEL, then ramps toward 0 at CREEP_GOV_RATE. While
+  # creeping, ACC_DECEL = clip(CREEP_GOV_K * (v_cap - vEgo), STOP_HOLD_DECEL, 0), rate-limited at CREEP_GOV_RATE,
+  # where v_cap = CREEP_GOV_SLOPE * (gap - reference gap), clipped to [CREEP_GOV_VMIN, CREEP_GOV_VMAX]. The
+  # reference gap is the mean lead distance over the last CREEP_GOV_REF_TIME of the hold; the gap is low-passed
+  # with CREEP_GOV_GAP_TAU. Route 23 (driver test): 330-480 brake pressure holds 1.5-3 mph against idle creep,
+  # the truck breaks away near 300, and the -1.2 hold makes ~1400 (so a ~0 request is a light ride, not a release).
+  CREEP_GOV_START_DECEL = -0.3   # m/s^2, first step out of the hold
+  CREEP_GOV_RATE = 0.55          # m/s^3, ramp/ride rate limit (both directions)
+  CREEP_GOV_K = 1.0              # (m/s^2) per (m/s) of speed error
+  CREEP_GOV_SLOPE = 0.3          # (m/s) of cap per m of gap growth
+  CREEP_GOV_VMIN = 0.224         # m/s (0.5 mph)
+  CREEP_GOV_VMAX = 0.76          # m/s (1.7 mph): the sim overshoots by 0.2-0.4 mph, so this lands at ~2 mph
+  CREEP_GOV_REF_TIME = 2.0       # s
+  CREEP_GOV_GAP_TAU = 0.4        # s
+  # The governor ends (normal release, as before) once the uncapped v_cap reaches LOW_SPEED_BRAKE_SPEED (the lead
+  # is ~7.5 m further away than at the stop), on a lead lost for CREEP_GOV_LEAD_LOST_TIME, above LOW_SPEED_BRAKE_SPEED or when stopping.
+  # Fallback if the ESP keeps holding at a ~0 request: CREEP_GOV_STILL_TIME at or above CREEP_GOV_NEAR_ZERO with
+  # no motion (vEgo < CREEP_GOV_MOTION_SPEED) -> release the request; re-apply once rolling at or above
+  # CREEP_GOV_REAPPLY_SPEED and within CREEP_GOV_REAPPLY_MARGIN of the cap. After a fallback, release again when
+  # the governor wants 0 and the truck is CREEP_GOV_RELEASE_MARGIN under the cap.
+  CREEP_GOV_LEAD_LOST_TIME = 0.5  # s; a shorter dropout keeps the last lead distance
+  CREEP_GOV_NEAR_ZERO = -0.02    # m/s^2
+  CREEP_GOV_STILL_TIME = 0.5     # s
+  CREEP_GOV_MOTION_SPEED = 0.05  # m/s
+  CREEP_GOV_REAPPLY_SPEED = 0.313  # m/s (0.7 mph)
+  CREEP_GOV_REAPPLY_MARGIN = 0.05  # m/s
+  CREEP_GOV_RELEASE_MARGIN = 0.15  # m/s
+  # A planner request at or below BRAKE_ENTER_ACCEL, or deeper than the governor's request by more than this,
+  # is applied at once (no ramp).
+  CREEP_GOV_BRAKE_MARGIN = 0.3   # m/s^2
+  # Real launch: the lead (CarControlSP.leadOne.aLeadK) accelerating at or above LEAD_LAUNCH_ACCEL for
+  # LEAD_LAUNCH_TIME in a row. Then the brake is released at once, exactly as from the hold before. No lead at
+  # the drive-off: released as before (nothing to creep behind).
+  LEAD_LAUNCH_ACCEL = 0.25       # m/s^2
+  LEAD_LAUNCH_TIME = 0.1         # s
 
   # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
   # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes

@@ -1,3 +1,5 @@
+from collections import deque
+
 import numpy as np
 
 from opendbc.can import CANPacker
@@ -60,6 +62,21 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.drag_exit_ramp = False
     # aEgo low-passed (DRAG_AEGO_FILTER_TAU) for the no-lead drag release; None until first use.
     self.a_ego_filt = None
+    # Ram HD creep governor (see CREEP_GOV_* in values.py). gov: governing a creep out of the hold behind a lead.
+    # gov_released: the fallback has dropped the request (the ESP held the truck at a ~0 request); gov_fallback:
+    # the fallback has fired at least once this creep. gov_still: s at a ~0 request with no motion.
+    self.gov = False
+    self.gov_released = False
+    self.gov_fallback = False
+    self.gov_still = 0.0
+    self.gov_ref = 0.0
+    # Lead distance low-passed (CREEP_GOV_GAP_TAU), None without a lead; raw distances over the hold.
+    self.gap_filt = None
+    self.hold_gaps = deque(maxlen=round(CarControllerParams.CREEP_GOV_REF_TIME / DT_CTRL))
+    # Frames in a row with the lead accelerating at or above LEAD_LAUNCH_ACCEL.
+    self.lead_go_frames = 0
+    # Frames in a row without a lead.
+    self.lead_lost_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, CC, CC_SP, CS)
@@ -141,7 +158,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame))
 
     if self.CP.openpilotLongitudinalControl:
-      can_sends.extend(self._long_control_messages(CC, CS))
+      can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
 
     self.frame += 1
 
@@ -224,7 +241,61 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.drag_exit_ramp = False
     return p.COAST_TORQUE_FLOOR if self.drag else max(raw, p.DRAG_WINDOW_FLOOR)
 
-  def _long_control_messages(self, CC, CS):
+  def _reset_gov(self):
+    self.gov = False
+    self.gov_released = False
+    self.gov_fallback = False
+    self.gov_still = 0.0
+
+  def _gov_cap(self):
+    """Uncapped and capped creep speed limit (m/s) from the lead distance gained since the stop."""
+    p = CarControllerParams
+    raw = p.CREEP_GOV_SLOPE * (self.gap_filt - self.gov_ref)
+    return raw, min(max(raw, p.CREEP_GOV_VMIN), p.CREEP_GOV_VMAX)
+
+  def _gov_step(self, accel, v_ego):
+    """One frame of the creep governor. Returns (braking, accel).
+
+    Ride request clip(K * (v_cap - vEgo), STOP_HOLD_DECEL, 0) (or the planner's request if lower), rate-limited at
+    CREEP_GOV_RATE. Real braking (planner at or below BRAKE_ENTER_ACCEL, or deeper than the current request by more
+    than CREEP_GOV_BRAKE_MARGIN) is applied at once. Fallback: CREEP_GOV_STILL_TIME at a ~0 request with no motion
+    releases the request; it is re-applied once rolling at CREEP_GOV_REAPPLY_SPEED near the cap.
+    """
+    p = CarControllerParams
+    _, v_cap = self._gov_cap()
+    g = min(max(p.CREEP_GOV_K * (v_cap - v_ego), p.STOP_HOLD_DECEL), 0.0)
+    target = min(g, accel)
+    prev = 0.0 if self.gov_released else self.accel
+    real = accel <= p.BRAKE_ENTER_ACCEL or accel < prev - p.CREEP_GOV_BRAKE_MARGIN
+    step = p.CREEP_GOV_RATE * DT_CTRL
+    if self.gov_released:
+      if real:
+        self.gov_released = False
+        return True, min(accel, 0.0)
+      if v_ego >= p.CREEP_GOV_REAPPLY_SPEED and v_ego >= v_cap - p.CREEP_GOV_REAPPLY_MARGIN:
+        self.gov_released = False
+        return True, max(target, -step)
+      return False, accel
+    if real:
+      out = min(accel, 0.0)
+    else:
+      out = min(max(target, prev - step), prev + step)
+    if v_ego >= p.CREEP_GOV_MOTION_SPEED:
+      self.gov_still = 0.0
+    elif out >= p.CREEP_GOV_NEAR_ZERO:
+      self.gov_still += DT_CTRL
+    release = self.gov_still >= p.CREEP_GOV_STILL_TIME - 1e-6
+    if self.gov_fallback and not real and g >= 0.0 and out >= p.CREEP_GOV_NEAR_ZERO and \
+       v_ego < v_cap - p.CREEP_GOV_RELEASE_MARGIN:
+      release = True
+    if release:
+      self.gov_released = True
+      self.gov_fallback = True
+      self.gov_still = 0.0
+      return False, accel
+    return True, out
+
+  def _long_control_messages(self, CC, CC_SP, CS):
     p = CarControllerParams
     gas_override = CS.out.gasPressed and CC.enabled and not CS.out.brakePressed
     # aEgo low-pass for the no-lead drag release (every frame, so it is warm when the drag state needs it).
@@ -232,6 +303,23 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.a_ego_filt = CS.out.aEgo
     else:
       self.a_ego_filt += (CS.out.aEgo - self.a_ego_filt) * DT_CTRL / (CarControllerParams.DRAG_AEGO_FILTER_TAU + DT_CTRL)
+    # Lead tracking for the creep governor (every frame, so the filter and the launch counter are warm).
+    lead = CC_SP.leadOne
+    lead_ok = bool(lead.status)
+    if lead_ok:
+      d_rel = float(lead.dRel)
+      if self.gap_filt is None or self.lead_lost_frames * DT_CTRL >= p.CREEP_GOV_LEAD_LOST_TIME - 1e-6:
+        self.gap_filt = d_rel
+      else:
+        self.gap_filt += (d_rel - self.gap_filt) * DT_CTRL / (p.CREEP_GOV_GAP_TAU + DT_CTRL)
+      if self.stop_hold:
+        self.hold_gaps.append(d_rel)
+      self.lead_lost_frames = 0
+    else:
+      # A short lead dropout keeps the last distance (the governor stays on); see CREEP_GOV_LEAD_LOST_TIME.
+      self.lead_lost_frames += 1
+    self.lead_go_frames = self.lead_go_frames + 1 if (lead_ok and lead.aLeadK >= p.LEAD_LAUNCH_ACCEL) else 0
+    lead_go = self.lead_go_frames * DT_CTRL >= p.LEAD_LAUNCH_TIME - 1e-6
     # No low-speed handback: the friction brake request stays active down to and at standstill.
     # ACC_STANDSTILL and ACC_GO are never sent (create_das_3 always packs them as 0).
     ramp = False
@@ -250,6 +338,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self._reset_gov()
       self.drag = False
       self.drag_exit_ramp = False
     elif (not CC.longActive) or CS.out.brakePressed:
@@ -264,6 +353,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       self.torque_last = None
       self.brake_mode = False
       self.stop_hold = False
+      self._reset_gov()
       self.drag = False
       self.drag_exit_ramp = False
     else:
@@ -274,11 +364,33 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # LongControl is stopping or the friction brake is already on. It is kept until the planner asks
       # to drive off (not stopping and accel >= STOP_HOLD_RELEASE_ACCEL), or the truck is rolling above
       # STOP_HOLD_EXIT_SPEED, then the brake logic below takes over.
+      # Creep governor exits. A real launch (lead_go), a lead lost for CREEP_GOV_LEAD_LOST_TIME, the lead ~7.5 m
+      # further away than at the stop (uncapped v_cap >= LOW_SPEED_BRAKE_SPEED) or rolling above
+      # LOW_SPEED_BRAKE_SPEED: normal release (brake mode off, like the release from the hold). Stopping: the
+      # stopping logic below, at once (the hold then ramps back in from there at STOP_HOLD_JERK).
+      if self.gov:
+        if stopping:
+          self._reset_gov()
+          self.brake_mode = True
+        elif (lead_go or self.lead_lost_frames * DT_CTRL >= p.CREEP_GOV_LEAD_LOST_TIME - 1e-6 or
+              v_ego > p.LOW_SPEED_BRAKE_SPEED or self._gov_cap()[0] >= p.LOW_SPEED_BRAKE_SPEED):
+          self._reset_gov()
+          self.brake_mode = False
       if self.stop_hold:
-        if v_ego > p.STOP_HOLD_EXIT_SPEED or (not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL):
+        if v_ego > p.STOP_HOLD_EXIT_SPEED:
           self.stop_hold = False
-      elif (stopping or self.brake_mode) and v_ego < p.STOP_HOLD_ENTER_SPEED:
+        elif not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL:
+          self.stop_hold = False
+          # Drive-off behind a lead that is not a real launch: govern the creep instead of releasing.
+          if self.CP.carFingerprint in RAM_HD and lead_ok and not lead_go:
+            self._reset_gov()
+            self.gov = True
+            self.gov_ref = sum(self.hold_gaps) / len(self.hold_gaps) if len(self.hold_gaps) else self.gap_filt
+            self.accel = max(self.accel if self.brake_mode else 0.0, p.CREEP_GOV_START_DECEL)
+            self.brake_mode = True
+      elif (stopping or (self.brake_mode and not self.gov)) and v_ego < p.STOP_HOLD_ENTER_SPEED:
         self.stop_hold = True
+        self.hold_gaps.clear()
       # Below LOW_SPEED_BRAKE_SPEED, once the friction brake is on, the -0.3 coast exit does not apply:
       # the engine idles at about +50 Nm there and cannot slow the truck, so releasing the brake lets
       # it creep (route 15, 12:40:48). Only a drive-off request (accel >= STOP_HOLD_RELEASE_ACCEL)
@@ -289,6 +401,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         prev = self.accel if self.brake_mode else min(accel, p.STOPPING_BRAKE_ACCEL)
         accel = max(p.STOP_HOLD_DECEL, min(prev, p.STOPPING_BRAKE_ACCEL) - p.STOP_HOLD_JERK * DT_CTRL)
         braking = True
+      elif self.gov:
+        braking, accel = self._gov_step(accel, v_ego)
       elif stopping:
         accel = min(accel, p.STOPPING_BRAKE_ACCEL)
         braking = True
@@ -296,7 +410,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         braking = accel < (p.STOP_HOLD_RELEASE_ACCEL if low_speed else p.BRAKE_EXIT_ACCEL)
       else:
         braking = accel <= p.BRAKE_ENTER_ACCEL
-      if braking and low_speed and not self.stop_hold:
+      if braking and low_speed and not self.stop_hold and not self.gov:
         # While rolling, the brake request follows the planner but never eases toward 0: at least
         # LOW_SPEED_BRAKE_DECEL so the pressure does not go to 0 before the stop. No step to the hold.
         accel = min(accel, p.LOW_SPEED_BRAKE_DECEL)
