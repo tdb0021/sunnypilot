@@ -16,7 +16,8 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
-from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import CRUISE_V_EGO_RC
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import CRUISE_V_EGO_RC, is_ram_hd_long
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_accel import LaneChangeAccel
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -42,6 +43,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.accel_boost = AccelBoost()
+
+    # Ram HD long: pick up speed during an openpilot lane change (second MPC without the old-lane lead)
+    self.lane_change_accel = None
+    if is_ram_hd_long(self.CP):
+      lc_mpc = LongitudinalMpc(dt=dt)
+      lc_mpc.fade_stop_distance = self.mpc.fade_stop_distance
+      self.lane_change_accel = LaneChangeAccel(lc_mpc, dt)
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     # Ram HD: smoothed vEgo for the plain-cruise set-speed error only (see no_lead_buffer.CRUISE_V_EGO_RC)
@@ -124,6 +132,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    if self.lane_change_accel is not None:
+      output_a_target, self.mpc.source = self.lane_change_accel.update(
+        sm, v_ego, reset_state, prev_accel_constraint, self.mpc, self.v_desired_filter.x, a_prev, output_a_target,
+        self.mpc.source, self.a_cruise, output_a_target_e2e, self.output_should_stop, self.fcw,
+        lambda mpc: get_accel_from_plan(np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.v_solution),
+                                        np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.a_solution),
+                                        CONTROL_N_T_IDX, action_t=action_t))
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.output_a_target = self.limit_no_lead_decel(sm, self.output_a_target, v_ego, v_cruise, self.output_should_stop, self.fcw)
 
