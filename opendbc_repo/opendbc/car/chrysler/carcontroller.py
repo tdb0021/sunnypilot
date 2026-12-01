@@ -55,8 +55,6 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.inch = False
     self.inch_braking = False
     self.inch_capped = False
-    # Consecutive frames with the lead accelerating at INCH_LEAD_LAUNCH_ACCEL or more (real-launch cue).
-    self.lead_go_frames = 0
     # Ram HD drag-state torque window (see DRAG_* in values.py). True while the coast request is pinned
     # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
     self.drag = False
@@ -148,7 +146,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame))
 
     if self.CP.openpilotLongitudinalControl:
-      can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
+      can_sends.extend(self._long_control_messages(CC, CS))
 
     self.frame += 1
 
@@ -258,11 +256,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.drag_exit_ramp = False
     return p.COAST_TORQUE_FLOOR if self.drag else max(raw, p.DRAG_WINDOW_FLOOR)
 
-  def _long_control_messages(self, CC, CC_SP, CS):
+  def _long_control_messages(self, CC, CS):
     p = CarControllerParams
-    lead = CC_SP.leadOne
-    self.lead_go_frames = self.lead_go_frames + 1 if (lead.status and lead.aLeadK >= p.INCH_LEAD_LAUNCH_ACCEL) else 0
-    lead_go = self.lead_go_frames * DT_CTRL >= p.INCH_LEAD_LAUNCH_TIME - 1e-6
     gas_override = CS.out.gasPressed and CC.enabled and not CS.out.brakePressed
     # aEgo low-pass for the no-lead drag release (every frame, so it is warm when the drag state needs it).
     if self.a_ego_filt is None:
@@ -316,8 +311,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if self.inch:
         if stopping or v_ego > p.LOW_SPEED_BRAKE_SPEED:
           self.inch = False
-        elif accel >= p.INCH_LAUNCH_ACCEL or lead_go:
-          # real launch (request or lead): released at once, as from the hold (no re-latch of the hold at standstill)
+        elif accel >= p.INCH_LAUNCH_ACCEL:
+          # real launch: released at once, as from the hold (no re-latch of the hold at standstill)
           self.inch = False
           self.brake_mode = False
         elif accel <= 0.0 and v_ego < p.STOP_HOLD_ENTER_SPEED:
@@ -332,7 +327,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         drive_off = not stopping and accel >= p.STOP_HOLD_RELEASE_ACCEL
         if v_ego > p.STOP_HOLD_EXIT_SPEED or drive_off:
           self.stop_hold = False
-          if drive_off and accel < p.INCH_LAUNCH_ACCEL and lead.status and not lead_go and self.CP.carFingerprint in RAM_HD:
+          if drive_off and accel < p.INCH_LAUNCH_ACCEL and self.CP.carFingerprint in RAM_HD:
             self.inch = True
             self.inch_braking = True
             self.inch_capped = False

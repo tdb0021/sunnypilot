@@ -210,14 +210,6 @@ class CarControllerParams:
   # skips the ramp and is applied at once. Stopping (LongControlState.stopping) also leaves inch mode at once.
   INCH_BRAKE_MARGIN = 0.3  # m/s^2
   # Inch mode ends above LOW_SPEED_BRAKE_SPEED (5 mph), on a real launch, stopping, disengage, gas or brake pedal.
-  # Real launch from the lead: the lead's accel (CarControlSP.leadOne.aLeadK) at or above INCH_LEAD_LAUNCH_ACCEL for
-  # INCH_LEAD_LAUNCH_TIME in a row is a real launch even while the request is still below INCH_LAUNCH_ACCEL: no inch
-  # mode at the drive-off, or out of it at once. The planner's drive-off request starts near +0.1 for creeps and
-  # launches alike (routes 21/22); the lead's accel is what separates them. Route 21/22 hold releases: creeps peak
-  # at +0.15 in their first 2 s, launches reach +0.27..+0.5 (16:41:58 and 15:59:41 already at the drive-off,
-  # 16:47:37 after ~0.5 s, 16:51:46 after ~1.4 s). No lead at the drive-off also releases as before (nothing to creep behind).
-  INCH_LEAD_LAUNCH_ACCEL = 0.25  # m/s^2
-  INCH_LEAD_LAUNCH_TIME = 0.1  # s
 
   # Speed-dependent torque map: torque = interp(vEgo, TORQUE_MAP_BP, TORQUE_BASE) +
   # interp(vEgo, TORQUE_MAP_BP, TORQUE_GAIN) * accel. Fit from 4.5k one-second windows of routes
