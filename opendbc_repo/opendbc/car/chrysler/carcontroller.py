@@ -17,6 +17,11 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 DAS_3_DT = 2 * DT_CTRL  # DAS_3 is sent every other control frame (50 Hz)
 
+# Ram HD lane-keep icon: steering saturation, the same test openpilot's lateral controller uses for its
+# steer-saturated alert (latcontrol.py _check_saturation): torque request at the limit, above 10 m/s, not
+# limited by the car's torque limits and no driver torque, held for CP.steerLimitTimer.
+LAT_SAT_MIN_SPEED = 10.0  # m/s, latcontrol sat_check_min_speed
+
 
 def torque_base(v_ego):
   """Zero-accel hold torque (Nm) at this speed."""
@@ -42,6 +47,9 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.last_lkas_falling_edge = 0
     self.lkas_control_bit_prev = False
     self.last_button_frame = 0
+    # Ram HD lane-keep icon: saturation timer (s) and the side of the last saturated request (+1 left, -1 right).
+    self.lat_sat_time = 0.0
+    self.lat_sat_dir = 0
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
@@ -112,8 +120,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # HUD alerts
     if self.frame % 25 == 0:
       if CS.lkas_car_model != -1:
+        ram_hd_state = self._ram_hd_lkas_hud_state(CC, CS, lkas_active) if self.CP.carFingerprint in RAM_HD else "off"
         can_sends.append(chryslercan.create_lkas_hud(self.packer, self.CP, lkas_active, CC.hudControl.visualAlert,
-                                                     self.hud_count, CS.lkas_car_model, CS.auto_high_beam, self.mads))
+                                                     self.hud_count, CS.lkas_car_model, CS.auto_high_beam, self.mads,
+                                                     ram_hd_state))
         self.hud_count += 1
 
     # steering
@@ -149,6 +159,9 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         apply_torque = 0
       self.apply_torque_last = apply_torque
 
+      if self.CP.carFingerprint in RAM_HD:
+        self._update_lat_saturation(CC, CS, lkas_active and lkas_control_bit, apply_torque)
+
       can_sends.append(chryslercan.create_lkas_command(self.packer, self.CP, int(apply_torque), lkas_control_bit))
 
     if self.frame % 10 == 0 and self.CP.carFingerprint not in (RAM_CARS | CUSW_CARS):
@@ -168,6 +181,32 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     new_actuators.accel = self.accel
 
     return new_actuators, can_sends
+
+  def _update_lat_saturation(self, CC, CS, steering, apply_torque):
+    """Ram HD lane-keep icon: openpilot's steer-saturated test, run on what the car code sees.
+
+    Saturated: the torque request is at the limit (|torque| within 1e-3 of 1), above LAT_SAT_MIN_SPEED, the
+    torque we send is not being held back by the torque limits (within 1e-2 of the request, as controlsd's
+    steer_limited_by_safety) and the driver is not steering. The timer counts up while saturated and down
+    otherwise, clipped to CP.steerLimitTimer, and reports saturation once it is full (as latcontrol).
+    """
+    torque = CC.actuators.torque
+    sat = (steering and abs(torque) >= 1.0 - 1e-3 and CS.out.vEgo > LAT_SAT_MIN_SPEED and not CS.out.steeringPressed
+           and abs(torque - apply_torque / self.params.STEER_MAX) <= 1e-2)
+    if sat:
+      self.lat_sat_dir = 1 if torque > 0 else -1
+    dt = self.params.STEER_STEP * DT_CTRL
+    self.lat_sat_time = float(np.clip(self.lat_sat_time + (dt if sat else -dt), 0.0, self.CP.steerLimitTimer))
+
+  def _ram_hd_lkas_hud_state(self, CC, CS, lkas_active):
+    """Ram HD DAS_6 icon state: green steering, white ready (incl. below the steering speed, MADS paused,
+    blinker, braking), orange while steering saturated, on the side the truck is drifting toward."""
+    saturated = lkas_active and self.lat_sat_time > self.CP.steerLimitTimer - 1e-3
+    # Saturated asking for more left (positive) torque: the truck is drifting right, toward the right line.
+    drift_right = saturated and self.lat_sat_dir > 0
+    drift_left = saturated and self.lat_sat_dir < 0
+    ready = CC.latActive or CC.enabled or self.mads.paused or CS.out.cruiseState.available
+    return chryslercan.ram_hd_lkas_hud_state(lkas_active, ready, drift_left, drift_right)
 
   def _limit_torque_rise(self, target, v_ego):
     """Limit how fast the DAS_3 torque request rises, per DAS_3 frame. Decreases pass through.

@@ -1,7 +1,7 @@
 from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.crc import CRC8J1850
-from opendbc.car.chrysler.values import CUSW_CARS, RAM_CARS, CarControllerParams
+from opendbc.car.chrysler.values import CUSW_CARS, RAM_CARS, RAM_HD, CarControllerParams
 
 
 def _display_speed(set_speed, conversion):
@@ -10,8 +10,45 @@ def _display_speed(set_speed, conversion):
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 
 
-def create_lkas_hud(packer, CP, lkas_active, hud_alert, hud_count, car_model, auto_high_beam, mads):
+# Ram HD DAS_6 as the DASM sends it for its own LaneSense (Dec 1 capture), by state:
+# (CAR_MODEL = byte 1, the LaneSense state code; LKAS_STATUS = byte 4; LKAS_LEVEL = byte 6; LKAS_DISABLED).
+# Bytes 0, 2, 3 and 5 (apart from AUTO_HIGH_BEAM_ON) are always 0 on this truck.
+RAM_HD_LKAS_HUD = {
+  "off": (0x01, 0x83, 0, 1),          # 00 01 00 00 83 00 00 01
+  "white": (0x04, 0x87, 1, 0),        # 00 04 00 00 87 00 01 00  on, not steering
+  "green": (0x03, 0x87, 2, 0),        # 00 03 00 00 87 00 02 00  steering (lines tracked)
+  "orange_left": (0x09, 0x87, 3, 0),  # 00 09 00 00 87 00 03 00  left line close
+  "orange_right": (0x0A, 0x87, 3, 0), # 00 0a 00 00 87 00 03 00  right line close
+}
+
+
+def ram_hd_lkas_hud_state(lkas_active, ready, drift_left, drift_right):
+  """Ram HD lane-keep icon: green while steering, orange (side) while steering at the torque limit and
+  drifting toward that line, white while lateral is ready but not steering, otherwise off."""
+  if lkas_active:
+    if drift_left:
+      return "orange_left"
+    if drift_right:
+      return "orange_right"
+    return "green"
+  return "white" if ready else "off"
+
+
+def create_lkas_hud(packer, CP, lkas_active, hud_alert, hud_count, car_model, auto_high_beam, mads, ram_hd_state="off"):
   # LKAS_HUD - Controls what lane-keeping icon is displayed
+
+  if CP.carFingerprint in RAM_HD:
+    # The HD cluster only reads the DASM's own fields (byte 1 state code, byte 4, byte 6, LKAS_DISABLED);
+    # the colour/lines/alerts fields below are never set by the DASM on this truck, so they stay 0.
+    code, status, level, disabled = RAM_HD_LKAS_HUD[ram_hd_state]
+    values = {
+      "CAR_MODEL": code,
+      "LKAS_STATUS": status,
+      "LKAS_LEVEL": level,
+      "LKAS_DISABLED": disabled,
+      "AUTO_HIGH_BEAM_ON": auto_high_beam,
+    }
+    return packer.make_can_msg("DAS_6", 0, values)
 
   # == Color ==
   # 0 hidden?

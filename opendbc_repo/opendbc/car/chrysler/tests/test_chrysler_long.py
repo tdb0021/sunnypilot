@@ -9,6 +9,7 @@ from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.carcontroller import torque_base, torque_gain
 from opendbc.car.chrysler.interface import CarInterface
 from opendbc.car.chrysler.values import CAR, DBC, CarControllerParams, ChryslerSafetyFlags
+from opendbc.sunnypilot.car.chrysler.mads import MadsDataSP
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -2083,3 +2084,171 @@ class TestChryslerDas4Icon(unittest.TestCase):
     for _ in range(20):
       _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
       self.assertFalse(any(a == 0x1F5 for a, _, _ in sends))
+
+
+class TestChryslerRamHdLaneKeepIcon(unittest.TestCase):
+  """Ram HD DAS_6 (0x275) lane-keep icon, as the DASM sends it for its own LaneSense (Dec 1 capture)."""
+  FRAMES = {
+    "off": "0001000083000001",
+    "white": "0004000087000100",
+    "green": "0003000087000200",
+    "orange_left": "0009000087000300",
+    "orange_right": "000a000087000300",
+  }
+  VA = structs.CarControl.HUDControl.VisualAlert
+
+  def _pack(self, candidate, state, auto_high_beam=0, hud_alert=None, lkas_active=True, car_model=1):
+    CP, _ = _params(candidate, alpha_long=True)
+    packer = CANPacker(DBC[candidate][Bus.pt])
+    mads = MadsDataSP(False, False, False)
+    addr, dat, bus = chryslercan.create_lkas_hud(packer, CP, lkas_active, hud_alert or self.VA.none, 10, car_model,
+                                                 auto_high_beam, mads, state)
+    return addr, bytes(dat), bus
+
+  def test_create_lkas_hud_ram_hd_states(self):
+    for state, frame in self.FRAMES.items():
+      with self.subTest(state=state):
+        addr, dat, bus = self._pack(CAR.RAM_HD_5TH_GEN, state)
+        self.assertEqual((addr, bus), (0x275, 0))
+        self.assertEqual(dat.hex(), frame)
+        # the camera's byte 1 (car_model) is not copied on the HD, the steer-required alert does not change the
+        # frame, and auto high beam (bit 47) still passes through
+        self.assertEqual(self._pack(CAR.RAM_HD_5TH_GEN, state, car_model=0x0E)[1].hex(), frame)
+        self.assertEqual(self._pack(CAR.RAM_HD_5TH_GEN, state, hud_alert=self.VA.steerRequired)[1].hex(), frame)
+        self.assertEqual(self._pack(CAR.RAM_HD_5TH_GEN, state, auto_high_beam=1)[1][5], 0x80)
+
+  def test_state_logic(self):
+    f = chryslercan.ram_hd_lkas_hud_state
+    self.assertEqual(f(True, True, False, False), "green")
+    self.assertEqual(f(True, False, False, False), "green")
+    self.assertEqual(f(True, True, True, False), "orange_left")
+    self.assertEqual(f(True, True, False, True), "orange_right")
+    self.assertEqual(f(False, True, False, False), "white")
+    self.assertEqual(f(False, True, True, True), "white")  # no orange unless steering
+    self.assertEqual(f(False, False, False, False), "off")
+
+  def _run(self, candidate, setup, n=400, step=None):
+    """Run the controller n frames; return the last DAS_6 frame. step(CI, CC, i) can change inputs per frame."""
+    CP, CP_SP = _params(candidate, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CI.CS.out.vEgo = 25.0
+    CC = structs.CarControl()
+    CC_SP = structs.CarControlSP()
+    setup(CI, CC, CC_SP)
+    frames = []
+    for i in range(n):
+      if step is not None:
+        step(CI, CC, i)
+      _, sends = CI.apply(CC.as_reader(), CC_SP, 0)
+      frames += [bytes(d).hex() for a, d, b in sends if a in (0x275, 0xFA, 0x2A6) and b == 0]
+    self.assertTrue(frames)
+    return frames, CI
+
+  def _steering(self, CI, CC, CC_SP):
+    CI.CS.out.cruiseState.available = True
+    CC.enabled = CC.latActive = True
+    CC.actuators.torque = 0.3
+
+  def test_controller_states(self):
+    def off(CI, CC, CC_SP):
+      pass
+
+    def main_on(CI, CC, CC_SP):  # ready to enable
+      CI.CS.out.cruiseState.available = True
+
+    def mads_paused(CI, CC, CC_SP):  # MADS on, lateral paused (brake / blinker)
+      CI.CS.out.cruiseState.available = True
+      CC_SP.mads.available = CC_SP.mads.enabled = True
+
+    def below_steer_speed(CI, CC, CC_SP):
+      self._steering(CI, CC, CC_SP)
+      CI.CS.out.vEgo = 10.0  # minSteerSpeed is 16 m/s on the HD
+
+    def lane_change(CI, CC, CC_SP):
+      self._steering(CI, CC, CC_SP)
+      CI.CS.out.leftBlinker = True
+      CC.actuators.torque = 0.8
+
+    def mads_steering(CI, CC, CC_SP):
+      CI.CS.out.cruiseState.available = True
+      CC_SP.mads.available = CC_SP.mads.enabled = True
+      CC.latActive = True
+      CC.actuators.torque = -0.5
+
+    def steer_required(CI, CC, CC_SP):
+      self._steering(CI, CC, CC_SP)
+      CC.hudControl.visualAlert = self.VA.steerRequired
+
+    for setup, state in ((off, "off"), (main_on, "white"), (mads_paused, "white"), (below_steer_speed, "white"),
+                         (self._steering, "green"), (lane_change, "green"), (mads_steering, "green"), (steer_required, "green")):
+      with self.subTest(state=setup.__name__):
+        frames, _ = self._run(CAR.RAM_HD_5TH_GEN, setup)
+        self.assertEqual(frames[-1], self.FRAMES[state])
+    # after a stop of steering (EPS lockout first 2 s), the icon is white until the control bit comes on
+    frames, _ = self._run(CAR.RAM_HD_5TH_GEN, self._steering, n=150)
+    self.assertEqual(set(frames), {self.FRAMES["white"]})
+
+  def _saturated(self, torque, hold, after=None, n=None, eps_follows=True, **kw):
+    def step(CI, CC, i):
+      if eps_follows:  # the EPS motor torque follows what we send (otherwise the measured-torque limit holds it back)
+        CI.CS.out.steeringTorqueEps = CI.CC.apply_torque_last
+      if i >= 300:
+        CC.actuators.torque = torque if i < 300 + hold else (after if after is not None else torque)
+      for k, v in kw.items():
+        setattr(CI.CS.out, k, v)
+    n = n or 300 + hold + (60 if after is not None else 0)
+    return self._run(CAR.RAM_HD_5TH_GEN, self._steering, n=n, step=step)
+
+  def test_orange_when_saturated_on_the_side_it_drifts_to(self):
+    # saturated left (positive) request: drifting right
+    frames, CI = self._saturated(1.0, 100)
+    self.assertEqual(frames[-1], self.FRAMES["orange_right"])
+    frames, CI = self._saturated(-1.0, 150)  # longer ramp from +0.3 to -1
+    self.assertEqual(frames[-1], self.FRAMES["orange_left"])
+
+  def test_orange_needs_the_saturation_timer(self):
+    # the torque ramps up 14 per 50 Hz frame from 0.3*361 to 361 (~0.36 s), then the 0.4 s timer must fill
+    frames, _ = self._saturated(1.0, 50)
+    self.assertEqual(frames[-1], self.FRAMES["green"])
+
+  def test_orange_clears_back_to_green(self):
+    frames, _ = self._saturated(1.0, 100, after=0.5)
+    self.assertIn(self.FRAMES["orange_right"], frames)
+    self.assertEqual(frames[-1], self.FRAMES["green"])
+
+  def test_no_orange_while_the_torque_limits_hold_the_command_back(self):
+    frames, _ = self._saturated(1.0, 100, eps_follows=False)
+    self.assertEqual(frames[-1], self.FRAMES["green"])
+
+  def test_no_orange_with_driver_torque_or_at_low_speed(self):
+    frames, _ = self._saturated(1.0, 100, steeringPressed=True)
+    self.assertNotIn(self.FRAMES["orange_right"], frames)
+    frames, _ = self._saturated(1.0, 100, vEgo=9.0)  # below 10 m/s (and the steering speed): white
+    self.assertEqual(frames[-1], self.FRAMES["white"])
+    self.assertNotIn(self.FRAMES["orange_right"], frames)
+
+  def test_other_cars_unchanged(self):
+    # frames as before this change (byte 1 = 0 = the camera's CAR_MODEL in this harness)
+    expected = {
+      CAR.RAM_1500_5TH_GEN: {"off": "0100000000000000", "steering": "0100000000000000", "steer_required": "0000000600000000"},
+      CAR.CHRYSLER_PACIFICA_2018: {"off": "0100000000000000", "steering": "0200030700000000", "steer_required": "0000000600000000"},
+      CAR.JEEP_GRAND_CHEROKEE_2019: {"off": "0100000000000000", "steering": "0200030700000000", "steer_required": "0000000600000000"},
+    }
+
+    def steer_required(CI, CC, CC_SP):
+      self._steering(CI, CC, CC_SP)
+      CC.hudControl.visualAlert = self.VA.steerRequired
+
+    for car, exp in expected.items():
+      for name, setup in (("off", lambda CI, CC, CC_SP: None), ("steering", self._steering), ("steer_required", steer_required)):
+        with self.subTest(car=car, state=name):
+          frames, _ = self._run(car, setup)
+          self.assertEqual(frames[-1], exp[name])
+
+    # saturation on another car changes nothing
+    def sat(CI, CC, i):
+      if i >= 300:
+        CC.actuators.torque = 1.0
+    frames, _ = self._run(CAR.CHRYSLER_PACIFICA_2018, self._steering, n=450, step=sat)
+    self.assertEqual(frames[-1], "0200030700000000")
