@@ -16,7 +16,8 @@ long brake because it only released near 0 m/s^2. With no lead:
   NO_LEAD_RAMP m/s of overspeed, so braking stays gentle and continuous;
 * requests at or below NO_LEAD_HARD_ACCEL (-1.5 m/s^2) are left alone, as are should_stop, forceDecel
   and FCW, so a real stop or a hazard is never softened;
-* with a lead present nothing changes.
+* with a lead present nothing changes, and neither does a plan sourced from the model/e2e (a red-light stop
+  eases through -1.5 and must not be flattened to coast): the floor is for plain set-speed tracking only.
 
 Speed controller (controlsd/LongControl): inside the buffer the set-speed error is treated as on target.
 While there is no lead, both plan sources are plain cruise (not a lead, the model/e2e, a curve, a map or a
@@ -64,8 +65,11 @@ def no_lead_min_accel(v_ego: float, v_cruise: float) -> float:
 
 
 def limit_no_lead_decel(a_target: float, v_ego: float, v_cruise: float, has_lead: bool,
-                        should_stop: bool = False, force_decel: bool = False, fcw: bool = False) -> float:
-  if has_lead or should_stop or force_decel or fcw:
+                        should_stop: bool = False, force_decel: bool = False, fcw: bool = False,
+                        plan_cruise: bool = True) -> float:
+  # plan_cruise: the plan's source is plain cruise (set-speed tracking). A model/e2e (or lead) decel is the model's
+  # own request, e.g. a red-light stop easing through -1.5, so it is never floored.
+  if has_lead or should_stop or force_decel or fcw or not plan_cruise:
     return a_target
   if a_target <= NO_LEAD_HARD_ACCEL:
     return a_target

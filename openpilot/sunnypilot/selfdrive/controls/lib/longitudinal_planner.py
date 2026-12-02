@@ -5,7 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.cereal import messaging, custom
+from openpilot.cereal import log, messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
@@ -77,7 +77,9 @@ class LongitudinalPlannerSP:
     if not self.no_lead_buffer:
       return a_target
     has_lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
-    return limit_no_lead_decel(a_target, v_ego, v_cruise, has_lead, should_stop, sm['controlsState'].forceDecel, fcw)
+    # the floor is only for plain cruise; the plan source (self.mpc.source) was set in the same update as a_target
+    plan_cruise = self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise
+    return limit_no_lead_decel(a_target, v_ego, v_cruise, has_lead, should_stop, sm['controlsState'].forceDecel, fcw, plan_cruise)
 
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():

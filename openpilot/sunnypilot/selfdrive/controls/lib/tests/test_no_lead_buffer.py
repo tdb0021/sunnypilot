@@ -53,6 +53,48 @@ class TestNoLeadBuffer(unittest.TestCase):
     self.assertTrue(all(b <= a + 1e-12 for a, b in zip(floors, floors[1:], strict=False)))
     self.assertTrue(all(abs(b - a) < 0.06 for a, b in zip(floors, floors[1:], strict=False)))
 
+  def test_floor_is_for_plain_cruise_only(self):
+    # STE-15: a model/e2e decel is not floored (red light, route 31 9:20:52: -1.4 at 4.3 mph became -0.25 and the
+    # truck rolled), a plain-cruise decel with no lead still is.
+    v_low = 4.3 * 0.44704
+    v_40 = 40 * 0.44704
+    # 1. cruise source, no lead, -0.4: floored to coast level
+    self.assertEqual(lim(-0.4, 20.0, plan_cruise=True), NO_LEAD_COAST_ACCEL)
+    self.assertEqual(lim(-0.4, 20.0), NO_LEAD_COAST_ACCEL)  # default is cruise
+    # 2. e2e/model source, -1.4 at 4.3 mph: passes through
+    self.assertEqual(lim(-1.4, v_low, plan_cruise=False), -1.4)
+    # 3. e2e source, -1.2 at about 40 mph: passes through
+    self.assertEqual(lim(-1.2, v_40, plan_cruise=False), -1.2)
+    # mild model decels pass too (3 s of -0.34..-0.70 was hidden before)
+    for a in (-0.3, -0.5, -0.7, -1.0):
+      self.assertEqual(lim(a, 20.0, plan_cruise=False), a)
+    # cruise source still ramps in gently above the buffer
+    self.assertEqual(lim(-1.2, V_CRUISE + NO_LEAD_BUFFER + 2.0, plan_cruise=True), NO_LEAD_OVERSPEED_ACCEL)
+
+  def test_planner_passes_plan_source_and_is_gated(self):
+    from openpilot.cereal import log
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+    src = log.LongitudinalPlan.LongitudinalPlanSource
+
+    def sm(lead=False):
+      lead_msg = SimpleNamespace(present=lead)
+      return {'radarState': SimpleNamespace(leadOne=lead_msg, leadTwo=SimpleNamespace(present=False)),
+              'controlsState': SimpleNamespace(forceDecel=False)}
+
+    def plan(ram_hd, source):
+      p = LongitudinalPlannerSP.__new__(LongitudinalPlannerSP)  # only the fields limit_no_lead_decel reads
+      p.no_lead_buffer = ram_hd
+      p.mpc = SimpleNamespace(source=source)
+      return p
+    # Ram HD: cruise source floored, e2e source passes, lead source with a real lead passes
+    self.assertEqual(plan(True, src.cruise).limit_no_lead_decel(sm(), -0.4, 20.0, V_CRUISE, False, False), NO_LEAD_COAST_ACCEL)
+    self.assertEqual(plan(True, src.e2e).limit_no_lead_decel(sm(), -1.4, 1.9, V_CRUISE, False, False), -1.4)
+    self.assertEqual(plan(True, src.e2e).limit_no_lead_decel(sm(), -1.2, 17.9, V_CRUISE, False, False), -1.2)
+    self.assertEqual(plan(True, src.lead0).limit_no_lead_decel(sm(lead=True), -0.4, 20.0, V_CRUISE, False, False), -0.4)
+    # other cars: untouched whatever the source
+    for s in (src.cruise, src.e2e):
+      self.assertEqual(plan(False, s).limit_no_lead_decel(sm(), -0.4, 20.0, V_CRUISE, False, False), -0.4)
+
   def test_lead_present_is_normal(self):
     for v_ego in (20.0, 29.0, 35.0):
       for a in (-0.3, -1.0, -3.0):
