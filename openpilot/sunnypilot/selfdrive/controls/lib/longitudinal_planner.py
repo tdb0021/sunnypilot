@@ -32,7 +32,8 @@ class LongitudinalPlannerSP:
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
-    self.accel_boost_sp = AccelBoostSP()
+    # Ram HD: the boost's lead gate ignores part of a far lead's slow reading (see accel_boost.FAR_LEAD_DEADBAND)
+    self.accel_boost_sp = AccelBoostSP(far_lead_deadband=is_ram_hd_long(CP))
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
     self.no_lead_buffer = is_ram_hd_long(CP)
     # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
