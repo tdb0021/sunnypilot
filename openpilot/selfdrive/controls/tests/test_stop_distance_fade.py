@@ -31,7 +31,7 @@ def simulate(fade, personality, v0, gap0, lead_speed, t_end, lag=0.3):
     rs = SimpleNamespace(leadOne=lead(gap, v_l, (lead_speed(t + DT_MDL) - v_l) / DT_MDL), leadTwo=lead(0., 0., present=False))
     mpc.set_weights(not (v < 0.05 and v_l < 0.05), personality=personality)
     mpc.set_cur_state(v, a_tgt)
-    mpc.update(rs, personality=personality)
+    mpc.update(None, rs, personality=personality)  # no model leads: radar-only trajectory (the pre-Chronos behavior)
     vt = np.interp(CONTROL_N_T_IDX, T_IDXS, mpc.v_solution)
     at = np.interp(CONTROL_N_T_IDX, T_IDXS, mpc.a_solution)
     a_tgt = float(np.clip(get_accel_from_plan(vt, at, CONTROL_N_T_IDX, action_t=0.2 + DT_MDL), -3.5, 2.0))

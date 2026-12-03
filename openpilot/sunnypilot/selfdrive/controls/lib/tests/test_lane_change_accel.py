@@ -4,6 +4,7 @@ Copyright (c) 2021-, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import inspect
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,6 +17,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_accel import (LaneChangeAccel, LC_ACCEL_MAX, LC_JERK_MAX,
                                                                           LC_MIN_GAP_T, driver_cancelled,
                                                                           old_lead_too_close, target_side_blocked)
@@ -40,17 +42,19 @@ class FakeMpc:
     self.plan_a = plan_a
     self.source = Source.lead1
     self.updates = []
+    self.models = []
     self.x_sol = np.zeros((13, 3))
     self.a_prev = np.zeros(13)
     self.solver = SimpleNamespace(set=lambda *a: None)
 
-  def set_weights(self, *a, **k):
+  def set_weights(self, prev_accel_constraint=True, personality=None):
     pass
 
   def set_cur_state(self, v, a):
     pass
 
-  def update(self, radarstate, personality=None):
+  def update(self, modelV2, radarstate, personality=None):  # same signature as LongitudinalMpc.update (checked below)
+    self.models.append(modelV2)
     self.updates.append(radarstate)
 
 
@@ -72,6 +76,19 @@ def step(lca, sm, a_normal=-0.1, a_prev=-0.1, a_cruise=2.0, a_e2e=0.7, v_ego=25.
 class TestLaneChangeAccelLogic(OpenpilotTestCase):
   def setup_method(self):
     self.fresh()
+
+  def test_fake_mpc_matches_real_signatures(self):
+    # the fake above must stay call-compatible with the real MPC (a stale fake hid the Chronos merge crash)
+    for name in ('update', 'set_weights', 'set_cur_state'):
+      real = inspect.signature(getattr(LongitudinalMpc, name))
+      fake = inspect.signature(getattr(FakeMpc, name))
+      assert list(real.parameters) == list(fake.parameters), name
+
+  def test_model_and_no_lead_stand_in_passed_to_mpc(self):
+    sm = sm_lc()
+    step(self.lca, sm)
+    assert self.mpc.models[-1] is sm['modelV2']
+    assert self.mpc.updates[-1].leadOne.modelProb == 0.0  # LongitudinalMpc.update reads leadOne.modelProb
 
   def fresh(self):
     self.mpc = FakeMpc()
@@ -223,7 +240,7 @@ class PlannerSm(dict):
                left_bs=False, e2e=0.7):
     super().__init__()
     for s in ('carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'carControl', 'liveMapDataSP',
-              'carStateSP', 'gpsLocation', 'gpsLocationExternal'):
+              'carStateSP', 'gpsLocation', 'gpsLocationExternal', 'vehicleParameters'):
       self[s] = messaging.new_message(s).__getattr__(s)
     self.v_ego = v_ego
     cs = self['carState']
@@ -239,9 +256,16 @@ class PlannerSm(dict):
     self['modelV2'].meta.laneChangeDirection = lcd
     self['modelV2'].action.desiredAcceleration = e2e
     md = self['modelV2']
+    # the planner now feeds the model's lead trajectories to the MPC (upstream #39445): three leads like modeld
+    for model_lead in md.init('leadsV3', len(ModelConstants.LEAD_T_OFFSETS)):
+      model_lead.t = ModelConstants.LEAD_T_IDXS
+      model_lead.x = [0.] * len(ModelConstants.LEAD_T_IDXS)
+      model_lead.v = [0.] * len(ModelConstants.LEAD_T_IDXS)
+      model_lead.a = [0.] * len(ModelConstants.LEAD_T_IDXS)
     md.velocity.x = [v_ego] * ModelConstants.IDX_N
     md.orientationRate.z = [1e-4] * ModelConstants.IDX_N  # straight road (exactly 0 divides by zero in SCC-V)
     md.position.x = [float(v_ego * t) for t in ModelConstants.T_IDXS]
+    md.position.t = ModelConstants.T_IDXS  # AccelBoost reads the plan's average speed from position
     self.lead_one, self.lead_two = lead_one, lead_two
 
   def advance(self, a, t):
@@ -253,6 +277,13 @@ class PlannerSm(dict):
       if ld is not None:
         out.dRel, out.vLead, out.vLeadK, out.aLeadK, out.aLeadTau, out.modelProb = ld[0], ld[1], ld[1], 0., 1.5, 0.99
         out.vRel = ld[1] - self.v_ego
+    # the model's own leads follow the radar ones (0 = old lane, 1 = the one expected in 2 s); lead speed constant
+    for j, ld in enumerate((self.lead_one, self.lead_two)):
+      model_lead = self['modelV2'].leadsV3[j]
+      model_lead.prob = 0.99 if ld is not None else 0.
+      if ld is not None:
+        model_lead.x = [ld[0] + (ld[1] - self.v_ego) * t for t in ModelConstants.LEAD_T_IDXS]
+        model_lead.v = [ld[1]] * len(ModelConstants.LEAD_T_IDXS)
 
 
 def run_planner(CP, sm, n=60):
@@ -274,6 +305,21 @@ class TestLaneChangeAccelPlanner(OpenpilotTestCase):
     assert lc[-1] > LC_ACCEL_MAX - 0.05
     assert np.all(np.diff(lc) <= LC_JERK_MAX * DT_MDL + 1e-6)
     assert np.all(lc >= base - 1e-6)
+
+  def test_lane_change_with_lead_solves_second_mpc(self):
+    # the exact path that crashed plannerd on the Chronos first drive: engaged + lane change + old-lane lead, real MPCs
+    for lead_two in (None, (60., 26.)):
+      sm = PlannerSm(lcs=LCS.laneChangeStarting, lcd=LCD.left, lead_two=lead_two)
+      planner = LongitudinalPlanner(make_cp(), structs.CarParamsSP(), init_v=sm.v_ego)
+      assert planner.lane_change_accel is not None
+      active = []
+      for i in range(30):
+        sm.advance(0., i * DT_MDL)
+        planner.update(sm)  # must not raise
+        active.append(planner.lane_change_accel.active)
+        assert np.isfinite(planner.output_a_target)
+        assert planner.lane_change_accel.mpc.solution_status == 0 or not planner.lane_change_accel.active
+      assert any(active)  # the second (lane-change) MPC really ran
 
   def test_target_lane_lead_respected(self):
     # the model's 2 s lead (target lane) closer and slower than the old lead: it is the cap, nothing to lift

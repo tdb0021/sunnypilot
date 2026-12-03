@@ -47,7 +47,8 @@ LC_MIN_GAP_T = 1.0   # s, time gap (standard follow is 1.45 s)
 LC_MIN_GAP_M = 10.0  # m
 _GAP_T = np.arange(0.0, LC_CLEAR_T + 1e-6, 0.25)
 
-_NO_LEAD = SimpleNamespace(present=False)
+# LongitudinalMpc.update reads radarState.leadOne.modelProb (crash counter), so the stand-in carries it
+_NO_LEAD = SimpleNamespace(present=False, modelProb=0.0)
 
 
 def old_lead_too_close(lead, v_ego: float) -> bool:
@@ -117,7 +118,8 @@ class LaneChangeAccel:
       warm_start(self.mpc, main_mpc)
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     self.mpc.set_cur_state(v_cur, a_prev)
-    self.mpc.update(SimpleNamespace(leadOne=_NO_LEAD, leadTwo=sm['radarState'].leadTwo), personality=personality)
+    self.mpc.update(sm['modelV2'], SimpleNamespace(leadOne=_NO_LEAD, leadTwo=sm['radarState'].leadTwo),
+                    personality=personality)
     self.active = True
 
     a_lc, source = min([(plan_accel(self.mpc), self.mpc.source),
