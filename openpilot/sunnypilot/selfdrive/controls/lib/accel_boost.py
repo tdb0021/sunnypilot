@@ -17,6 +17,13 @@ ACCEL_BOOST_BUILD, ACCEL_BOOST_RELEASE = 0.2, 1.0  # m/s^3
 BRAKE_PROB = (0.1, 0.3)  # the model's brake press in 4 s: it wants to slow
 GAS_PROB = (0.6, 0.8)  # predicts a human gas press at this hypothesis at about 23%
 CURVE_LAT_ACCEL = (1.5, 2.5)
+LEAD_SPEED_DELTA = (-0.5, 0.5)  # vEgo - vLead in m/s: full boost below the first, none above the second
+# Ram HD (vision-only leads): the reported far-lead speed reads low and the error grows with range (route 36, Dec 2:
+# median -1.9 mph at 60-76 m, -3 to -4.5 mph beyond 90 m, which is more than the +-0.5 m/s gate above). So the "lead is
+# slower than us" side of the gate ignores up to this much closing speed, fading in with distance:
+# 0 m/s at 55 m or less (identical to every other car there), 3.5 m/s at 76 m (250 ft), 4.5 m/s at 100 m or more.
+FAR_LEAD_DEADBAND_D = (55.0, 76.0, 100.0)  # leadOne.dRel, m
+FAR_LEAD_DEADBAND = (0.0, 3.5, 4.5)  # m/s of vEgo - vLead ignored
 
 
 def get_boost_max(personality=log.LongitudinalPersonality.standard):
@@ -30,8 +37,20 @@ def get_boost_max(personality=log.LongitudinalPersonality.standard):
     raise NotImplementedError("Longitudinal personality not supported")
 
 
+def lead_speed_delta(v_ego: float, v_lead: float, d_rel: float, far_lead_deadband: bool = False) -> float:
+  """vEgo - vLead for the lead gate. With far_lead_deadband (Ram HD only) a lead that reads slower than us has the
+  distance-scaled deadband taken off, never past 0: a lead that reads our speed or faster, any lead inside 55 m, and a
+  much slower or stopped lead (closing speed well over the deadband) are not helped past what the reading says."""
+  delta = v_ego - v_lead
+  if far_lead_deadband and delta > 0.0:
+    delta = max(delta - float(np.interp(d_rel, FAR_LEAD_DEADBAND_D, FAR_LEAD_DEADBAND)), 0.0)
+  return delta
+
+
 class AccelBoostSP:
-  def __init__(self):
+  def __init__(self, far_lead_deadband: bool = False):
+    self.far_lead_deadband = far_lead_deadband  # Ram HD with openpilot long only (is_ram_hd_long), set by the planner
+    self.lead_v_eff = None  # Ram HD + aggressive (FollowGapConfirm): lead speed for the gate instead of leadOne.vLead; None = reported
     self.params = Params()
     self.frame = -1
     self.enabled = False
@@ -60,6 +79,12 @@ class AccelBoostSP:
     want = max(float(np.interp(brake_probs[1], BRAKE_PROB, [1.0, 0.0])), float(np.interp(gas_probs[1], GAS_PROB, [0.0, 1.0])))
     want = 0.0 if model.action.shouldStop else want
     want *= float(np.interp(abs(model.action.desiredCurvature) * sm['carState'].vEgo ** 2, CURVE_LAT_ACCEL, [1.0, 0.0]))
+    lead = sm['radarState'].leadOne
+    if lead.present:
+      # No boost once we are at or above the lead's speed: it would only close the gap.
+      v_lead = lead.vLead if self.lead_v_eff is None else self.lead_v_eff
+      delta = lead_speed_delta(sm['carState'].vEgo, v_lead, lead.dRel, self.far_lead_deadband)
+      want *= float(np.interp(delta, LEAD_SPEED_DELTA, [1.0, 0.0]))
     target = want * get_boost_max(sm['selfdriveState'].personality)
     self.boost = float(np.clip(target, self.boost - ACCEL_BOOST_RELEASE * DT_MDL, self.boost + ACCEL_BOOST_BUILD * DT_MDL))
     speed_scale = np.interp(sm['carState'].vEgo, [ACCEL_BOOST_MIN_SPEED, 2 * ACCEL_BOOST_MIN_SPEED], [0.0, 1.0])
