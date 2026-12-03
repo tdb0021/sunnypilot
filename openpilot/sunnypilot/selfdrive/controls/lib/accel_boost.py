@@ -50,6 +50,7 @@ def lead_speed_delta(v_ego: float, v_lead: float, d_rel: float, far_lead_deadban
 class AccelBoostSP:
   def __init__(self, far_lead_deadband: bool = False):
     self.far_lead_deadband = far_lead_deadband  # Ram HD with openpilot long only (is_ram_hd_long), set by the planner
+    self.lead_v_eff = None  # Ram HD + aggressive (FollowGapConfirm): lead speed for the gate instead of leadOne.vLead; None = reported
     self.params = Params()
     self.frame = -1
     self.enabled = False
@@ -81,7 +82,8 @@ class AccelBoostSP:
     lead = sm['radarState'].leadOne
     if lead.present:
       # No boost once we are at or above the lead's speed: it would only close the gap.
-      delta = lead_speed_delta(sm['carState'].vEgo, lead.vLead, lead.dRel, self.far_lead_deadband)
+      v_lead = lead.vLead if self.lead_v_eff is None else self.lead_v_eff
+      delta = lead_speed_delta(sm['carState'].vEgo, v_lead, lead.dRel, self.far_lead_deadband)
       want *= float(np.interp(delta, LEAD_SPEED_DELTA, [1.0, 0.0]))
     target = want * get_boost_max(sm['selfdriveState'].personality)
     self.boost = float(np.clip(target, self.boost - ACCEL_BOOST_RELEASE * DT_MDL, self.boost + ACCEL_BOOST_BUILD * DT_MDL))

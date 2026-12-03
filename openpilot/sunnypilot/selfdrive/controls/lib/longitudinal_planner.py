@@ -11,6 +11,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
+from openpilot.sunnypilot.selfdrive.controls.lib.follow_gap_confirm import FollowGapConfirm
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import is_ram_hd_long, limit_no_lead_decel
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
@@ -34,6 +35,8 @@ class LongitudinalPlannerSP:
     self.e2e_alerts_helper = E2EAlertsHelper()
     # Ram HD: the boost's lead gate ignores part of a far lead's slow reading (see accel_boost.FAR_LEAD_DEADBAND)
     self.accel_boost_sp = AccelBoostSP(far_lead_deadband=is_ram_hd_long(CP))
+    # Ram HD + aggressive: lead speed for the follow distance and the boost gate once dRel has held steady (follow_gap_confirm.py)
+    self.follow_gap = FollowGapConfirm(is_ram_hd_long(CP))
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
     self.no_lead_buffer = is_ram_hd_long(CP)
     # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
@@ -71,6 +74,12 @@ class LongitudinalPlannerSP:
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
+
+  def update_follow_gap(self, sm: messaging.SubMaster) -> float | None:
+    """Effective lead speed for the lead MPC input and the AccelBoostSP lead gate, or None (nothing changes)."""
+    lead_v_eff = self.follow_gap.update(sm)
+    self.accel_boost_sp.lead_v_eff = lead_v_eff
+    return lead_v_eff
 
   def limit_no_lead_decel(self, sm: messaging.SubMaster, a_target: float, v_ego: float, v_cruise: float,
                           should_stop: bool, fcw: bool) -> float:

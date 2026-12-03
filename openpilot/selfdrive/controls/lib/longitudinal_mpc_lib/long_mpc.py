@@ -319,11 +319,11 @@ class LongitudinalMpc:
     lead_xv = np.column_stack((x_lead_traj, v_lead_traj))
     return lead_xv
 
-  def process_lead(self, lead):
+  def process_lead(self, lead, v_lead_eff=None):
     v_ego = self.x0[1]
     if lead is not None and lead.present:
       x_lead = lead.dRel
-      v_lead = lead.vLead
+      v_lead = lead.vLead if v_lead_eff is None else v_lead_eff
       a_lead = lead.aLeadK
       a_lead_tau = lead.aLeadTau
     else:
@@ -342,16 +342,19 @@ class LongitudinalMpc:
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv
 
-  def update(self, radarstate, personality=log.LongitudinalPersonality.standard):
+  def update(self, radarstate, personality=log.LongitudinalPersonality.standard, lead_v_eff=None):
     t_follow = get_T_FOLLOW(personality)
 
     lead_xv_0 = self.process_lead(radarstate.leadOne)
+    # Ram HD (FollowGapConfirm): the follow distance of leadOne is planned for this lead speed instead of the reported
+    # one. lead_xv_0 (the reported lead) stays what the FCW check below uses; leadTwo is untouched.
+    lead_xv_0_mpc = lead_xv_0 if lead_v_eff is None else self.process_lead(radarstate.leadOne, lead_v_eff)
     lead_xv_1 = self.process_lead(radarstate.leadTwo)
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
     # and then treat that as a stopped car/obstacle at this new distance.
-    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
+    lead_0_obstacle = lead_xv_0_mpc[:,0] + get_stopped_equivalence_factor(lead_xv_0_mpc[:,1])
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
@@ -373,7 +376,7 @@ class LongitudinalMpc:
       # After a reset the solution is all zeros, which gives the full STOP_DISTANCE (old behavior).
       v_pred = np.array(self.x_sol[:,1])
       v_pred[0] = self.x0[1]
-      v_lead = np.where(x_obstacles[:,0] <= x_obstacles[:,1], lead_xv_0[:,1], lead_xv_1[:,1])  # the obstacle's lead
+      v_lead = np.where(x_obstacles[:,0] <= x_obstacles[:,1], lead_xv_0_mpc[:,1], lead_xv_1[:,1])  # the obstacle's lead
       shift, self.params[:,5] = get_stop_distance_params(v_pred, v_lead, t_follow)
       self.params[:,2] += shift
 
