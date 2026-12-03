@@ -2,7 +2,7 @@
 import math
 from numbers import Number
 
-from openpilot.cereal import log
+from openpilot.cereal import custom, log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
@@ -24,6 +24,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import in_no_lead_buffer, is_ram_hd_long
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -43,10 +44,13 @@ class Controls(ControlsExt):
     ControlsExt.__init__(self, self.CP, self.params)
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
+    # Ram HD: no PI wind-up inside the no-lead overspeed buffer (needs the SP plan source).
+    self.no_lead_buffer = is_ram_hd_long(self.CP)
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext,
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext +
+                                  (['longitudinalPlanSP'] if self.no_lead_buffer else []),
                                   poll='selfdriveState')
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
 
@@ -136,7 +140,15 @@ class Controls(ControlsExt):
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
-    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    in_buffer = False
+    if self.no_lead_buffer:
+      radar = self.sm['radarState']
+      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, radar.leadOne.present or radar.leadTwo.present,
+                                    long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise,
+                                    self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
+                                    long_plan.shouldStop)
+    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
+                                            in_buffer))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

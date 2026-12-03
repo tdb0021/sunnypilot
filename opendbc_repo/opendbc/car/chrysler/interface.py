@@ -3,7 +3,7 @@ from opendbc.car import get_safety_config, scale_tire_stiffness_per_mass, struct
 from opendbc.car.chrysler.carcontroller import CarController
 from opendbc.car.chrysler.carstate import CarState
 from opendbc.car.chrysler.radar_interface import RadarInterface
-from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, ChryslerFlags, ChryslerSafetyFlags
+from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, CarControllerParams, ChryslerFlags, ChryslerSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP, ChryslerSafetyFlagsSP
 
@@ -14,6 +14,16 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.low,)
+
+  @staticmethod
+  def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
+    p = CarControllerParams
+    if CP.openpilotLongitudinalControl:
+      # Torque line reaches the 720 Nm command cap here. A higher planner accel
+      # only winds LongControl's integrator into that clip. Braking min is unchanged.
+      accel_max = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
+      return p.ACCEL_MIN, accel_max
+    return p.ACCEL_MIN, p.ACCEL_MAX
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -86,6 +96,24 @@ class CarInterface(CarInterfaceBase):
     if (0x62cc033 if candidate in CUSW_CARS else 0x2d0) in fingerprint[0]:
       ret.flags |= ChryslerFlags.HAS_BSM.value
 
+    # Ram 1500 and Ram HD only. Off unless the alpha-long toggle is on.
+    # Pacifica and Jeep are not included: their DASM sits on the bus we would
+    # have to share, and this port has not been checked there.
+    if candidate in RAM_CARS:
+      ret.alphaLongitudinalAvailable = True
+      if alpha_long:
+        ret.openpilotLongitudinalControl = True
+        ret.pcmCruise = False
+        ret.safetyConfigs[0].safetyParam |= ChryslerSafetyFlags.LONG.value
+        # 0.5 s is still a guess for Cummins turbo lag. The torque map is the open-road
+        # fit (550 Nm per m/s^2 + 200 Nm). ki is 0.3 so a speed error can add torque.
+        # get_pid_accel_limits stops the planner where that line hits 720 Nm.
+        # Stops are held by the friction brake request down to 0 (no low-speed handback). The stock
+        # standstill bits are never sent.
+        ret.longitudinalActuatorDelay = 0.5
+        ret.longitudinalTuning.kiBP = [0.]
+        ret.longitudinalTuning.kiV = [0.3]
+
     return ret
 
   @staticmethod
@@ -114,6 +142,11 @@ class CarInterface(CarInterfaceBase):
     if 0x4FF in fingerprint[0]:
       ret.flags |= ChryslerFlagsSP.NO_MIN_STEERING_SPEED.value
       stock_cp.minSteerSpeed = 0.
+
+    if stock_cp.openpilotLongitudinalControl:
+      # The 1500's stock-ACC engage speed (14.5 m/s, or 0 on some EPS fw) does not apply
+      # when openpilot owns gas and brake. Lateral min-steer-speed is unchanged.
+      stock_cp.minEnableSpeed = -1.
 
     ret.intelligentCruiseButtonManagementAvailable = True
 

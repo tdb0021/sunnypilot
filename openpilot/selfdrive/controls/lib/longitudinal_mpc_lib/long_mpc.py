@@ -53,7 +53,16 @@ T_IDXS = np.array(T_IDXS_LST)
 FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
+# Baked into the generated solver (get_safe_obstacle_distance in gen_long_ocp), so do not change it
+# without regenerating c_generated_code. Moving-speed fade: see get_stop_distance / update.
 STOP_DISTANCE = 6.0
+# Ram HD: the stop distance fades from the full STOP_DISTANCE at or below the first speed to 0 m at or
+# above the second, so the follow distance while moving is T_FOLLOW * v + v^2 / (2 * COMFORT_BRAKE)
+# (+ the lead's stopped-equivalence, as before). The speed that counts is the slower of the ego and the
+# lead, per MPC node, so a stopped (or about to stop) lead always keeps the full STOP_DISTANCE no matter how
+# fast the ego is still going, and a launch (ego near 0) keeps it too. Linear, so the desired distance is
+# continuous and for a moving lead still increases with ego speed.
+STOP_DISTANCE_FADE_V = (2.0, 5.0)  # m/s
 MIN_X_LEAD_FACTOR = 0.5
 
 # model/radar fusion
@@ -84,8 +93,32 @@ def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
 def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
   return (v_lead**2) / (2 * brake)
 
-def get_safe_obstacle_distance(v_ego, t_follow):
-  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
+def get_safe_obstacle_distance(v_ego, t_follow, stop_distance=STOP_DISTANCE):
+  return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + stop_distance
+
+def get_stop_distance(v_ego, v_lead=np.inf):
+  """Effective stop distance: the full STOP_DISTANCE unless both ego and lead are moving, fading to 0 m by 5 m/s."""
+  v_fade = np.minimum(v_ego, v_lead)
+  return STOP_DISTANCE * np.interp(v_fade, STOP_DISTANCE_FADE_V, [1.0, 0.0])
+
+def get_stop_distance_params(v_ego, v_lead, t_follow, danger_factor=LEAD_DANGER_FACTOR):
+  """Runtime parameters that give the compiled solver a speed-dependent stop distance.
+
+  The solver's desired distance is S(v) + STOP_DISTANCE with S = v^2 / (2 * COMFORT_BRAKE) + t_follow * v,
+  and its danger-zone limit is danger_factor * that. v_ego is a state, so the stop distance cannot be changed
+  at runtime directly. Instead shift the obstacle position by shift = STOP_DISTANCE - sd(v) and scale the
+  danger factor, which gives (x_obstacle + shift) - x_ego - (S + STOP_DISTANCE) = x_obstacle - x_ego - (S + sd)
+  and the same for the danger-zone limit with danger_factor * (S + sd). v_ego is the predicted ego speed
+  at each node (the previous solution) and v_lead the lead's speed at each node, so a stop keeps the full
+  STOP_DISTANCE at its end.
+  Returns (shift, danger_factor) arrays.
+  """
+  v = np.clip(np.asarray(v_ego, dtype=float), 0.0, None)
+  sd = get_stop_distance(v, np.clip(np.asarray(v_lead, dtype=float), 0.0, None))
+  shift = STOP_DISTANCE - sd
+  s = get_safe_obstacle_distance(v, t_follow, 0.0)
+  factor = (danger_factor * (s + sd) + shift) / (s + STOP_DISTANCE)
+  return shift, factor
 
 def gen_long_model():
   model = AcadosModel()
@@ -217,6 +250,8 @@ def gen_long_ocp():
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
     self.dt = dt
+    # Ram HD only (set by LongitudinalPlannerSP): fade the stop distance to 0 while moving.
+    self.fade_stop_distance = False
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.reset()
     self.source = LongitudinalPlanSource.cruise
@@ -356,6 +391,14 @@ class LongitudinalMpc:
     self.params[:,3] = np.copy(self.a_prev)
     self.params[:,4] = t_follow
     self.params[:,5] = LEAD_DANGER_FACTOR
+    if self.fade_stop_distance:
+      # Predicted ego speed per node: the previous solution, with the current speed at node 0.
+      # After a reset the solution is all zeros, which gives the full STOP_DISTANCE (old behavior).
+      v_pred = np.array(self.x_sol[:,1])
+      v_pred[0] = self.x0[1]
+      v_lead = np.where(x_obstacles[:,0] <= x_obstacles[:,1], lead_xv_0[:,1], lead_xv_1[:,1])  # the obstacle's lead
+      shift, self.params[:,5] = get_stop_distance_params(v_pred, v_lead, t_follow)
+      self.params[:,2] += shift
 
     self.run()
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and

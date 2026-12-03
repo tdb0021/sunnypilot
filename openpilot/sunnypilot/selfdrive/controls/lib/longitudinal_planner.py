@@ -5,11 +5,12 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.cereal import messaging, custom
+from openpilot.cereal import log, messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import is_ram_hd_long, limit_no_lead_decel
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
@@ -41,6 +42,9 @@ class LongitudinalPlannerSP:
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
+    self.no_lead_buffer = is_ram_hd_long(CP)
+    # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
+    mpc.fade_stop_distance = is_ram_hd_long(CP)
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -80,6 +84,16 @@ class LongitudinalPlannerSP:
     scc_curves = self.scc.vision.enabled and self.openpilot_longitudinal
     if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
+
+  def limit_no_lead_decel(self, sm: messaging.SubMaster, a_target: float, v_ego: float, v_cruise: float,
+                          should_stop: bool, fcw: bool) -> float:
+    """Ram HD: no friction braking for a small overspeed with no lead. Other platforms are unchanged."""
+    if not self.no_lead_buffer:
+      return a_target
+    has_lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
+    # the floor is only for plain cruise; the plan source (self.mpc.source) was set in the same update as a_target
+    plan_cruise = self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise
+    return limit_no_lead_decel(a_target, v_ego, v_cruise, has_lead, should_stop, sm['controlsState'].forceDecel, fcw, plan_cruise)
 
   def update(self, sm: messaging.SubMaster) -> None:
     self._update_curve_speed()

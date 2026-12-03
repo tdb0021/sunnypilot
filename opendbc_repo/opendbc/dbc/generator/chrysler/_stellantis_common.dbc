@@ -97,6 +97,7 @@ BO_ 501 DAS_4: 8 XXX
  SG_ ACC_SET_SPEED_MPH : 23|8@0+ (1,0) [0|3] "mph" XXX
  SG_ ACC_DISTANCE_CONFIG_1 : 1|2@0+ (1,0) [0|3] "" XXX
  SG_ ACC_DISTANCE_CONFIG_2 : 41|2@0+ (1,0) [0|3] "" XXX
+ SG_ ACC_HUD_MODE : 43|2@0+ (1,0) [0|3] "" XXX
  SG_ SPEED_DIGITAL : 63|8@0+ (1,0) [0|255] "mph" XXX
  SG_ ACC_STATE : 38|3@0+ (1,0) [0|7] "" XXX
  SG_ FCW_OFF : 25|2@0+ (1,0) [0|3] "" XXX
@@ -130,6 +131,8 @@ BO_ 571 CRUISE_BUTTONS: 3 XXX
  SG_ Cruise_OnOff : 6|1@1+ (1,0) [0|0] "" XXX
  SG_ ACC_OnOff : 7|1@1+ (1,0) [0|0] "" XXX
  SG_ ACC_Distance_Inc : 8|1@1+ (1,0) [0|0] "" XXX
+ SG_ ACC_Buttons_Spare_5 : 5|1@1+ (1,0) [0|1] "" XXX
+ SG_ ACC_Buttons_Spare_9 : 9|3@1+ (1,0) [0|7] "" XXX
  SG_ COUNTER : 15|4@0+ (1,0) [0|15] "" XXX
  SG_ CHECKSUM : 23|8@0+ (1,0) [0|255] "" XXX
 
@@ -153,7 +156,9 @@ BO_ 678 DAS_6: 8 XXX
  SG_ LKAS_LANE_LINES : 19|4@0+ (1,0) [0|1] "" XXX
  SG_ LKAS_ALERTS : 27|4@0+ (1,0) [0|1] "" XXX
  SG_ CAR_MODEL : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ LKAS_STATUS : 39|8@0+ (1,0) [0|255] "" XXX
  SG_ AUTO_HIGH_BEAM_ON : 47|1@1+ (1,0) [0|0] "" XXX
+ SG_ LKAS_LEVEL : 55|8@0+ (1,0) [0|255] "" XXX
  SG_ LKAS_DISABLED : 56|1@1+ (1,0) [0|0] "" XXX
 
 BO_ 720 BSM_1: 6 XXX

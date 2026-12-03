@@ -54,6 +54,17 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
 
+def get_res_sets_speed(CP) -> bool:
+  """Ram HD with openpilot long: RES+ with no saved set speed engages at the current speed, like SET."""
+  return CP.brand == "chrysler" and CP.carFingerprint == "RAM_HD_5TH_GEN" and CP.openpilotLongitudinalControl
+
+
+def resume_blocked(CP, CS, res_sets_speed: bool) -> bool:
+  """Block resume if cruise never previously enabled (no saved set speed), unless res_sets_speed."""
+  resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
+  return not CP.pcmCruise and CS.vCruise > 250 and resume_pressed and not res_sets_speed
+
+
 class SelfdriveD:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
@@ -76,6 +87,8 @@ class SelfdriveD:
       self.CP_SP = CP_SP
 
     self.car_events = CarEvents(self.CP)
+    # Ram HD long: RES+ with no saved speed acts as SET (initialize_v_cruise then sets the current speed)
+    self.res_sets_speed = get_res_sets_speed(self.CP)
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -243,8 +256,7 @@ class SelfdriveD:
       return
 
     # Block resume if cruise never previously enabled
-    resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
-    if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
+    if resume_blocked(self.CP, CS, self.res_sets_speed):
       self.events.add(EventName.resumeBlocked)
 
     # Handle DM
