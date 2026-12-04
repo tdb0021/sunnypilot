@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import numpy as np
+
 from opendbc.car import get_safety_config, scale_tire_stiffness_per_mass, structs
 from opendbc.car.chrysler.carcontroller import CarController
 from opendbc.car.chrysler.carstate import CarState
@@ -19,9 +21,13 @@ class CarInterface(CarInterfaceBase):
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
     p = CarControllerParams
     if CP.openpilotLongitudinalControl:
-      # Torque line reaches the 720 Nm command cap here. A higher planner accel
-      # only winds LongControl's integrator into that clip. Braking min is unchanged.
+      # The PI output is capped at the old straight-line cap (720 Nm on 200 + 550 * accel, 0.945 m/s^2) at
+      # every speed, so a higher planner accel only winds LongControl's integrator into that clip.
+      # Launch: below 30 mph (13.4 m/s) the cap is raised to LAUNCH_ACCEL_MAX (1.4 m/s^2 to 6 m/s, fading
+      # linearly to the line cap at 13.4 m/s), because the speed-based torque map needs far less than 720 Nm
+      # there (192-358 Nm at the cap). Above 30 mph the line cap is unchanged. Braking min is unchanged.
       accel_max = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
+      accel_max = max(accel_max, float(np.interp(current_speed, p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
       return p.ACCEL_MIN, accel_max
     return p.ACCEL_MIN, p.ACCEL_MAX
 
@@ -105,9 +111,10 @@ class CarInterface(CarInterfaceBase):
         ret.openpilotLongitudinalControl = True
         ret.pcmCruise = False
         ret.safetyConfigs[0].safetyParam |= ChryslerSafetyFlags.LONG.value
-        # 0.5 s is still a guess for Cummins turbo lag. The torque map is the open-road
-        # fit (550 Nm per m/s^2 + 200 Nm). ki is 0.3 so a speed error can add torque.
-        # get_pid_accel_limits stops the planner where that line hits 720 Nm.
+        # 0.5 s is still a guess for Cummins turbo lag. The torque map is the speed-based fit in values.py
+        # (TORQUE_BASE + TORQUE_GAIN * accel). ki is 0.3 so a speed error can add torque.
+        # get_pid_accel_limits caps the PI output: the old 720 Nm straight line (0.945 m/s^2) above 30 mph,
+        # raised below 30 mph by LAUNCH_ACCEL_MAX.
         # Stops are held by the friction brake request down to 0 (no low-speed handback). The stock
         # standstill bits are never sent.
         ret.longitudinalActuatorDelay = 0.5

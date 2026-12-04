@@ -54,6 +54,27 @@ class TestChryslerLongitudinal(unittest.TestCase):
         CP, _ = _params(candidate, alpha_long=True)
         self.assertEqual(list(CP.longitudinalTuning.kiV), [0.])
 
+  def test_launch_accel_cap(self):
+    p = CarControllerParams
+    line_cap = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
+    for candidate in (CAR.RAM_1500_5TH_GEN, CAR.RAM_HD_5TH_GEN):
+      CP, CP_SP = _params(candidate, alpha_long=True)
+      caps = {v: CarInterface.get_pid_accel_limits(CP, CP_SP, v, 25.)[1] for v in (0., 3., 6., 9.7, 13.4, 20., 30.)}
+      self.assertAlmostEqual(caps[0.], p.LAUNCH_ACCEL_MAX[0])
+      self.assertAlmostEqual(caps[6.], p.LAUNCH_ACCEL_MAX[0])
+      self.assertTrue(line_cap < caps[9.7] < caps[6.])
+      # above 30 mph (13.4 m/s) nothing changes
+      for v in (13.4, 20., 30.):
+        self.assertAlmostEqual(caps[v], line_cap)
+      # monotone fade and torque at the cap stays well under the command cap
+      for v in np.linspace(0., 14., 29):
+        cap = CarInterface.get_pid_accel_limits(CP, CP_SP, float(v), 25.)[1]
+        self.assertGreaterEqual(cap, line_cap - 1e-9)
+        self.assertLess(torque_base(float(v)) + torque_gain(float(v)) * cap, 0.55 * p.MAX_TORQUE_CMD)
+      # off without openpilot long
+      CP, CP_SP = _params(candidate, alpha_long=False)
+      self.assertEqual(CarInterface.get_pid_accel_limits(CP, CP_SP, 3., 25.), (p.ACCEL_MIN, p.ACCEL_MAX))
+
   def test_toggle_enables_ram_only(self):
     for candidate in (CAR.RAM_1500_5TH_GEN, CAR.RAM_HD_5TH_GEN):
       with self.subTest(candidate=candidate):

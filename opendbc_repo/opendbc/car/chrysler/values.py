@@ -107,7 +107,7 @@ class CarControllerParams:
   # Friction-brake decel still uses the openpilot standard of -3.5 m/s^2. The only
   # stock friction-brake samples on the 2020 HD were about -0.3 m/s^2 and under a second.
   ACCEL_MIN = -3.5           # m/s^2. Stock friction brake reached -2.75; -3.5 is the usual cap.
-  ACCEL_MAX = 2.0            # m/s^2 controller clip. The planner cap is get_pid_accel_limits.
+  ACCEL_MAX = 2.0            # m/s^2 controller clip. The PI cap is get_pid_accel_limits.
   MAX_TORQUE = 740.0         # Nm Ram HD safety ceiling (raw 4960). 937 Nm stock kicks stay outside.
   MIN_TORQUE = -120.0        # Nm. Deepest stock request was -98 Nm.
   # Stock "no brake" is raw 4093, which decodes to 3.9943 m/s^2. 4.0 packs to raw 4094.
@@ -240,12 +240,22 @@ class CarControllerParams:
   TORQUE_MAP_BP = [0., 5., 10., 15., 20., 25., 30., 35.]                    # m/s
   TORQUE_BASE = [10., 15., 30., 55., 95., 200., 255., 290.]                 # Nm at 0 m/s^2
   TORQUE_GAIN = [130., 200., 265., 360., 470., 540., 670., 670.]            # Nm / (m/s^2)
-  # The planner accel cap is still the old line, (MAX_TORQUE_CMD - TORQUE_OFFSET) / TORQUE_FROM_ACCEL,
-  # (720 - 200) / 550 ~= 0.945 m/s^2. It is conservative at every speed and is not used for the torque.
+  # The PI accel cap is still the old line, (MAX_TORQUE_CMD - TORQUE_OFFSET) / TORQUE_FROM_ACCEL,
+  # (720 - 200) / 550 ~= 0.945 m/s^2, at every speed above LAUNCH_ACCEL_BP[-1]. It is not used for the torque.
+  # (Through the speed map that cap is 358 Nm at 13.4 m/s, 539 at 20, 710 at 25 and past 720 above ~25.3 m/s, where
+  # the torque clip takes over.)
   TORQUE_FROM_ACCEL = 550.0  # Nm / (m/s^2), planner accel cap only
   TORQUE_OFFSET = 200.0      # Nm, planner accel cap only
   MIN_TORQUE_CMD = -120.0
   MAX_TORQUE_CMD = 720.0
+  # Launch accel cap. The line above caps the PI output at ~0.945 m/s^2 at every speed, but the speed-based
+  # torque map is far below 720 Nm at low speed (0.945 -> 133 Nm at 0 m/s, 280 Nm at 10 m/s, 358 Nm at 13.4 m/s)
+  # and the truck delivers 1.0-1.4 m/s^2 for it, so every launch pinned at the cap while the plan asked 1.4-2.0
+  # (Chronos drive, Dec 3 2026: 0-30 mph in 11 s). Up to LAUNCH_ACCEL_BP[1] the cap is LAUNCH_ACCEL_MAX[0], then
+  # it fades linearly to the line cap at 13.4 m/s (30 mph). Above 30 mph nothing changes. Torque at the cap is
+  # 192 Nm at 0 m/s, 316 Nm at 6 m/s and 358 Nm at 13.4 m/s (same as before), far under MAX_TORQUE_CMD.
+  LAUNCH_ACCEL_BP = [0., 6., 13.4]          # m/s
+  LAUNCH_ACCEL_MAX = [1.4, 1.4, 0.945]      # m/s^2 (last value = the line cap, never below it)
   # The DAS_3 engine torque request may rise at most this fast (decreases are not limited).
   # A 0.07 -> 0.9 m/s^2 planner ramp used to reach 720 Nm in under 2 s at ~1000 rpm, which
   # made the transmission kick down. 250 Nm/s is 5 Nm per 50 Hz DAS_3 frame.
