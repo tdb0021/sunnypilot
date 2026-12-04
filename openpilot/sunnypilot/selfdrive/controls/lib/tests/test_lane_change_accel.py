@@ -94,10 +94,11 @@ class TestLaneChangeAccelLogic(OpenpilotTestCase):
     self.mpc = FakeMpc()
     self.lca = LaneChangeAccel(self.mpc)
 
-  def run_lc(self, sm, n=60):
+  def run_lc(self, sm, n=60, a_e2e=2.0):
+    # e2e above the cap so this test can check the ramp and LC_ACCEL_MAX, not the model
     a, outs = -0.1, []
     for _ in range(n):
-      a, src = step(self.lca, sm, a_prev=a)
+      a, src = step(self.lca, sm, a_prev=a, a_e2e=a_e2e)
       outs.append((a, src))
     return outs
 
@@ -195,12 +196,12 @@ class TestOldLeadSafetyNet(OpenpilotTestCase):
   def test_criterion(self):
     v = 25.
     req = LC_MIN_GAP_T * v
-    # same speed: the truck's own 0.6 m/s^2 over 3 s closes 2.7 m
-    assert not old_lead_too_close(lead(d=req + 2.8, v=v), v)
-    assert old_lead_too_close(lead(d=req + 2.6, v=v), v)
+    # same speed: the truck's own LC_ACCEL_MAX (0.9 m/s^2) over 3 s closes 4.05 m
+    assert not old_lead_too_close(lead(d=req + 4.15, v=v), v)
+    assert old_lead_too_close(lead(d=req + 3.95, v=v), v)
     # closing at 3 m/s: 9 m more
-    assert not old_lead_too_close(lead(d=req + 11.8, v=v - 3.), v)
-    assert old_lead_too_close(lead(d=req + 11.6, v=v - 3.), v)
+    assert not old_lead_too_close(lead(d=req + 13.15, v=v - 3.), v)
+    assert old_lead_too_close(lead(d=req + 12.95, v=v - 3.), v)
     # a braking lead counts, an accelerating one does not
     assert old_lead_too_close(lead(d=req + 6., v=v, a=-1.), v)
     assert old_lead_too_close(lead(d=req + 2.6, v=v, a=2.), v)
@@ -299,7 +300,8 @@ def run_planner(CP, sm, n=60):
 class TestLaneChangeAccelPlanner(OpenpilotTestCase):
   def test_ram_hd_lifts_in_lane_change(self):
     base, _ = run_planner(make_cp(), PlannerSm())
-    lc, src = run_planner(make_cp(), PlannerSm(lcs=LCS.laneChangeStarting, lcd=LCD.left))
+    # e2e above the cap so the lift is limited by LC_ACCEL_MAX, not the model
+    lc, src = run_planner(make_cp(), PlannerSm(lcs=LCS.laneChangeStarting, lcd=LCD.left, e2e=2.0))
     assert np.max(base) < 0.15
     assert np.max(lc) <= LC_ACCEL_MAX + 1e-6
     assert lc[-1] > LC_ACCEL_MAX - 0.05

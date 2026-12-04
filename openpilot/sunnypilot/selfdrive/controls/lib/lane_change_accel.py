@@ -14,8 +14,9 @@ While openpilot is steering a lane change (laneChangeStarting) the planner also 
 in which the current lead (radarState.leadOne, the old-lane car) is left out. The lead the model expects to be
 following in 2 s (radarState.leadTwo = modelV2.leadsV3[1], the target-lane car once the change is under way) stays
 in it. That plan, the plain-cruise rule (never above the set speed) and the model's own accel (e2e) are min'd as
-usual, capped at LC_ACCEL_MAX and ramped up at no more than LC_JERK_MAX from the previous output. The result is used
-only when it is higher than the normal output, so it can only ever lift the normal plan, never lower it.
+usual, capped at LC_ACCEL_MAX and ramped up at no more than LC_JERK_MAX from the previous output. e2e stays in the
+min: this never overrides the model. The result is used only when it is higher than the normal output, so it can
+only ever lift the normal plan, never lower it.
 
 It stops for the rest of that lane change (back to the normal plan at once) when:
 * the lane change state leaves laneChangeStarting (finished, or the desire helper went back to off/pre);
@@ -35,8 +36,8 @@ from openpilot.common.realtime import DT_MDL
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
-LC_ACCEL_MAX = 0.6   # m/s^2, highest accel this may ask for (normal highway pickup; the model asked +0.5 to +0.7)
-LC_JERK_MAX = 0.5    # m/s^3, how fast it may raise the request above the previous output (0 to 0.6 in 1.2 s)
+LC_ACCEL_MAX = 0.9   # m/s^2, highest accel this may ask for (highway pickup; e2e stays in the min, so the model can still hold it back)
+LC_JERK_MAX = 0.75   # m/s^3, how fast it may raise the request above the previous output (0 to 0.9 in 1.2 s)
 
 # Old-lead safety net: keep following the old lead if, within the next LC_CLEAR_T seconds, assuming the truck
 # accelerates at the full LC_ACCEL_MAX and the lead keeps its current braking (lead acceleration is ignored), the gap
