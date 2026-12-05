@@ -20,16 +20,17 @@ long brake because it only released near 0 m/s^2. With no lead:
   eases through -1.5 and must not be flattened to coast): the floor is for plain set-speed tracking only.
 
 Speed controller (controlsd/LongControl): inside the buffer the set-speed error is treated as on target.
-While there is no lead, both plan sources are plain cruise (not a lead, the model/e2e, a curve, a map or a
-speed-limit target), no stop is planned, and vEgo is 0 to NO_LEAD_BUFFER over the set speed, the accel PI
-integrator (no_lead_buffer_integrator):
-* never winds up gas: it may rise only to unwind a decel request, and stops at zero;
-* winds up decel only until the output (integrator + a_target) reaches NO_LEAD_PI_FLOOR, which is closed
-  throttle at every speed but 0.2 m/s^2 short of the friction-brake entry (BRAKE_ENTER_ACCEL). An integrator
-  already below that holds.
-So a downgrade creep (truck accelerating past a small cruise decel) still gets closed throttle, but no longer
-winds the request into the brake. The plan's own a_target (the feedforward) always passes through, so a planner
-request below the floor still brakes.
+While there is no lead, the speed-limit/curve/map target is not active (longitudinalPlanSP is cruise), no stop is
+planned, and vEgo is within NO_LEAD_BUFFER (3 mph) of the set speed, OVER OR UNDER, and whatever the plan source
+(cruise or model/e2e: with no lead the e2e plan is the min of the candidates most of the time, Chronos), the accel
+PI integrator (no_lead_buffer_integrator):
+* never winds up gas OVER the set speed: it may rise only to unwind a decel request, and stops at zero. Under the
+  set speed (inside the buffer) gas wind-up is unchanged from before (hills, headwind: NO_LEAD_UNDER_GAS_WINDUP);
+* keeps integrator + plan target at or above NO_LEAD_PI_FLOOR (closed throttle at every speed, 0.2 m/s^2 short of the
+  friction-brake entry BRAKE_ENTER_ACCEL) while the plan target itself is above that. An integrator already below
+  it (wound up outside the buffer) is pulled back to it at once. A plan target at or below the floor passes through.
+So a downgrade creep or a long approach to the set speed still gets closed throttle, but never winds the request
+into the brake. The plan's own a_target (the feedforward) always passes through.
 """
 import numpy as np
 
@@ -76,13 +77,24 @@ def limit_no_lead_decel(a_target: float, v_ego: float, v_cruise: float, has_lead
   return max(a_target, no_lead_min_accel(v_ego, v_cruise))
 
 
+# True: inside the buffer UNDER the set speed the PI may still wind up gas (hills, headwind), as before the buffer
+# fix. False: the buffer would be symmetric and never wind gas on either side. Ram HD ships True.
+NO_LEAD_UNDER_GAS_WINDUP = True
+
+
 def in_no_lead_buffer(v_ego: float, v_cruise: float, has_lead: bool, plan_cruise: bool, plan_sp_cruise: bool,
                       should_stop: bool) -> bool:
-  """True when the PI must not wind away from zero: no lead, plain cruise targets, 0 < overspeed <= NO_LEAD_BUFFER."""
-  if has_lead or should_stop or not plan_cruise or not plan_sp_cruise:
+  """True when no lead and vEgo is within NO_LEAD_BUFFER (3 mph) of the set speed, over OR under, whatever the plan
+  source (cruise or model/e2e). Not for a curve/map/speed-limit target (plan_sp_cruise) or a planned stop.
+  plan_cruise is kept for call compatibility and no longer gates: with no lead the e2e plan is the min of the
+  candidates most of the time (Chronos), and it must not switch the buffer off."""
+  if has_lead or should_stop or not plan_sp_cruise:
     return False
-  over = v_ego - v_cruise
-  return 0.0 < over <= NO_LEAD_BUFFER
+  return abs(v_ego - v_cruise) <= NO_LEAD_BUFFER
+
+
+def buffer_gas_windup_ok(v_ego: float, v_cruise: float) -> bool:
+  return NO_LEAD_UNDER_GAS_WINDUP and v_ego <= v_cruise
 
 
 # Lowest PI output the no-lead buffer winds to. Closed throttle at every speed (raw torque is at the
@@ -90,11 +102,18 @@ def in_no_lead_buffer(v_ego: float, v_cruise: float, has_lead: bool, plan_cruise
 NO_LEAD_PI_FLOOR = -0.5
 
 
-def no_lead_buffer_integrator(i_prev: float, i_new: float, a_target: float) -> float:
-  """Integrator after one PI step inside the no-lead buffer (see the module docstring)."""
-  if i_new > i_prev:
-    return min(i_new, max(i_prev, 0.0))
-  if i_new < i_prev:
-    return max(i_new, min(i_prev, NO_LEAD_PI_FLOOR - a_target, 0.0))
-  return i_new
+def no_lead_buffer_integrator(i_prev: float, i_new: float, a_target: float, gas_windup_ok: bool = False) -> float:
+  """Integrator after one PI step inside the no-lead buffer (see the module docstring).
 
+  * gas: may rise only to unwind a decel request and stops at zero (unless gas_windup_ok, under the set speed);
+  * decel: while the plan itself is above NO_LEAD_PI_FLOOR the integrator is kept at or above
+    NO_LEAD_PI_FLOOR - a_target, so integrator + plan never goes below the floor. An integrator that is already
+    below that (wound up outside the buffer) is pulled back up to it at once, not held;
+  * a plan request at or below the floor passes through as before (no further decel wind-up, nothing pulled)."""
+  if i_new > i_prev and not gas_windup_ok:
+    i_new = min(i_new, max(i_prev, 0.0))
+  if a_target > NO_LEAD_PI_FLOOR:
+    return max(i_new, NO_LEAD_PI_FLOOR - a_target)
+  if i_new < i_prev:
+    return max(i_new, min(i_prev, 0.0))
+  return i_new

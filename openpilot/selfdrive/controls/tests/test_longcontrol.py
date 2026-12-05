@@ -78,10 +78,22 @@ class TestLongControlNoLeadBuffer(OpenpilotTestCase):
     self.assertAlmostEqual(min(out), NO_LEAD_PI_FLOOR, places=6)
     self.assertAlmostEqual(out[-1], NO_LEAD_PI_FLOOR, places=6)
     self.assertGreater(min(out), CarControllerParams.BRAKE_ENTER_ACCEL)
-    # An integrator already past the floor holds (no further wind-up).
+    # An integrator already past the floor is pulled back to it at once (never held in the brake zone).
     loc = self._loc(-0.6)
+    out = self._run(loc, 0.05, -0.15, 1, True)
+    self.assertGreaterEqual(out[0], NO_LEAD_PI_FLOOR - 1e-9)
     self._run(loc, 0.05, -0.15, 1000, True)
-    self.assertAlmostEqual(loc.pid.i, -0.6, places=9)
+    self.assertAlmostEqual(loc.pid.i, NO_LEAD_PI_FLOOR + 0.15, places=6)
+
+  def test_buffer_never_asks_for_the_brake_unless_plan_does(self):
+    from opendbc.car.chrysler.values import CarControllerParams
+    # 7:41 CT route 47: integrator wound to -0.7 outside the buffer, plan about -0.2: accel was -0.9 (brake)
+    out = self._run(self._loc(-0.7), 0.1, -0.2, 500, True)
+    self.assertGreater(min(out), CarControllerParams.BRAKE_ENTER_ACCEL)
+    self.assertGreaterEqual(min(out), -0.5 - 1e-9)
+    # a plan request below -0.5 passes through, PI contribution kept
+    out = self._run(self._loc(-0.1), 0.0, -0.9, 10, True)
+    self.assertAlmostEqual(out[-1], -1.0, places=2)
 
   def test_slowing_truck_does_not_wind_up_gas(self):
     loc = self._loc(0.3)

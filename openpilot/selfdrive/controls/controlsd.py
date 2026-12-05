@@ -24,7 +24,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
-from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import in_no_lead_buffer, is_ram_hd_long
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -141,14 +141,16 @@ class Controls(ControlsExt):
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     in_buffer = False
+    gas_windup_ok = False
     if self.no_lead_buffer:
       radar = self.sm['radarState']
       in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, radar.leadOne.present or radar.leadTwo.present,
                                     long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise,
                                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
                                     long_plan.shouldStop)
+      gas_windup_ok = buffer_gas_windup_ok(CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-                                            in_buffer))
+                                            in_buffer, gas_windup_ok))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
