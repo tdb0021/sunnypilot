@@ -405,6 +405,47 @@ class TestChryslerLongitudinal(unittest.TestCase):
           out.append(((dat[4] >> 4) & 0x7, raw_decel * 0.004885 - 16.0, raw_trq * 0.25 - 500.0))
     return out
 
+  def test_no_lead_overspeed_decel_ramps_from_measured_and_bypasses(self):
+    from opendbc.car import DT_CTRL
+    p = CarControllerParams
+    self.assertEqual(p.NO_LEAD_BRAKE_JERK, 0.4)
+    self.assertEqual(p.NO_LEAD_BRAKE_BYPASS_ACCEL, -1.0)
+    step = p.NO_LEAD_BRAKE_JERK * DT_CTRL
+    vego = 30.0
+    measured = -0.1
+    request = -0.8
+
+    def setup(accel, lead=False, stopping=False):
+      CI, CC = self._long_ci(vego)
+      CI.CS.out.aEgo = measured
+      CC.hudControl.setSpeed = vego - (p.DRAG_ENTER_OVERSPEED + 0.5)
+      CC.hudControl.leadVisible = lead
+      CC.actuators.accel = accel
+      if stopping:
+        CC.actuators.longControlState = LongCtrlState.stopping
+      return CI, CC
+
+    CI, CC = setup(request)
+    seq = self._brake_frames(CI, CC, 400)
+    start = min(max(measured, p.COAST_BRAKE_ACCEL), 0.0)
+    # DAS_3 is every other control frame, and each control frame moves one jerk step.
+    expect = start
+    for frame in seq:
+      expect = float(np.clip(request, expect - step, expect + step))
+      self.assertAlmostEqual(frame[1], expect, delta=0.003)
+      expect = float(np.clip(request, expect - step, expect + step))
+    self.assertAlmostEqual(seq[-1][1], request, delta=0.003)
+    self.assertAlmostEqual(seq[0][1], start - step, delta=0.004)
+    for a, b in zip(seq, seq[1:], strict=False):
+      self.assertLessEqual(a[1] - b[1], 2 * step + 0.006)
+      self.assertGreaterEqual(b[1], request - 0.004)
+
+    for lead, stopping, accel in ((True, False, request), (False, True, request), (False, False, -1.0)):
+      CI, CC = setup(accel, lead=lead, stopping=stopping)
+      first = self._brake_frames(CI, CC, 2)[0][1]
+      self.assertAlmostEqual(first, accel, places=2)
+      self.assertIsNone(CI.CC.decel_ramp)
+
   def test_brake_mode_has_hysteresis(self):
     p = CarControllerParams
     self.assertEqual(p.COAST_BRAKE_ACCEL, -0.7)

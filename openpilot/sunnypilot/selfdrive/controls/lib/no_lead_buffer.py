@@ -34,7 +34,7 @@ into the brake. The plan's own a_target (the feedforward) always passes through.
 """
 import numpy as np
 
-from opendbc.car.chrysler.values import CAR
+from opendbc.car.chrysler.values import CAR, CarControllerParams
 
 # Plain-cruise set-speed error (longitudinal_planner.get_cruise_accel): the Ram HD uses vEgo through a first-order
 # filter with this time constant (s) instead of raw vEgo. At highway speed raw vEgo carries a ~1.2 Hz driveline /
@@ -117,3 +117,35 @@ def no_lead_buffer_integrator(i_prev: float, i_new: float, a_target: float, gas_
   if i_new < i_prev:
     return max(i_new, min(i_prev, 0.0))
   return i_new
+
+
+# No-lead overspeed (above the buffer). With no lead, no planned stop, no curve/map/speed-limit target and no FCW, more
+# than NO_LEAD_BUFFER over the set speed the controller aims for a mild measured decel instead of chasing the set speed:
+# * the PI tracks aEgo to no_lead_overspeed_ref (-0.15 m/s^2 just over the buffer, -0.25 at +1 m/s, -0.8 at +3 m/s for
+#   a big set-speed drop), with the plan's own a_target kept if it asks for less decel;
+# * anti-windup: the PI never winds below NO_LEAD_OVS_PI_MIN, just past the friction-brake entry, so nothing is stored
+#   to unload when the truck crosses back into the buffer;
+# * once the request has reached BRAKE_ENTER_ACCEL the carcontroller is in brake mode, where DAS_3 ACC_DECEL is a measured
+#   decel target (the ESP closes the loop on aEgo: 57 brake episodes, aEgo = 1.00 * request - 0.09). From then the request
+#   is the decel we want, min(ref, NO_LEAD_OVS_BRAKE_HOLD), not the PI's powertrain number, until the set speed
+#   (NO_LEAD_OVS_RELEASE), where it hands back at BRAKE_EXIT_ACCEL with no stored integrator.
+# The enter/exit thresholds are unchanged; NO_LEAD_OVS_BRAKE_HOLD sits just under BRAKE_EXIT_ACCEL so brake mode holds.
+NO_LEAD_OVS_REF_BP = [0.0, 1.0, 3.0]        # m/s over (set speed + NO_LEAD_BUFFER)
+NO_LEAD_OVS_REF_V = [-0.15, -0.25, -0.8]    # m/s^2
+NO_LEAD_OVS_PI_MIN = CarControllerParams.BRAKE_ENTER_ACCEL - 0.05       # -0.75
+NO_LEAD_OVS_BRAKE_HOLD = CarControllerParams.BRAKE_EXIT_ACCEL - 0.02    # -0.32
+NO_LEAD_OVS_RELEASE = 0.0                   # m/s over the set speed
+# PI request slew (m/s^3) while in the buffer or the overspeed zone (no lead only), so a hand-over between the two
+# (the +0.24 step at 12:14:56.6 on route 4d) is a ramp. Not applied to the brake hold value or with a lead.
+NO_LEAD_SLEW = 0.5
+
+
+def in_no_lead_overspeed(v_ego: float, v_cruise: float, has_lead: bool, plan_sp_cruise: bool, should_stop: bool,
+                         fcw: bool, a_target: float) -> bool:
+  if has_lead or should_stop or fcw or not plan_sp_cruise or a_target <= NO_LEAD_HARD_ACCEL:
+    return False
+  return v_ego - v_cruise > NO_LEAD_BUFFER
+
+
+def no_lead_overspeed_ref(v_ego: float, v_cruise: float) -> float:
+  return float(np.interp(v_ego - (v_cruise + NO_LEAD_BUFFER), NO_LEAD_OVS_REF_BP, NO_LEAD_OVS_REF_V))

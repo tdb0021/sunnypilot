@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from opendbc.car.chrysler.values import CAR, CarControllerParams
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
   NO_LEAD_BUFFER, NO_LEAD_COAST_ACCEL, NO_LEAD_HARD_ACCEL, NO_LEAD_OVERSPEED_ACCEL, NO_LEAD_RAMP,
-  NO_LEAD_PI_FLOOR, buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long, no_lead_buffer_integrator, limit_no_lead_decel, no_lead_min_accel,
+  NO_LEAD_PI_FLOOR, NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_OVS_PI_MIN, NO_LEAD_OVS_REF_V, NO_LEAD_SLEW,
+  buffer_gas_windup_ok, in_no_lead_buffer, in_no_lead_overspeed, is_ram_hd_long, no_lead_buffer_integrator,
+  no_lead_overspeed_ref, limit_no_lead_decel, no_lead_min_accel,
 )
 
 V_CRUISE = 29.0  # 65 mph
@@ -186,6 +188,62 @@ class TestNoLeadBuffer(unittest.TestCase):
     self.assertEqual(f(0.3, 0.29, -1.5), 0.29)
     self.assertEqual(f(0.001, -0.002, -1.5), 0.0)
     self.assertEqual(f(-0.14, -0.15, -1.2), -0.14)
+
+
+class TestNoLeadOverspeed(unittest.TestCase):
+  def test_overspeed_gate(self):
+    v = V_CRUISE + NO_LEAD_BUFFER + 0.5
+    self.assertTrue(in_no_lead_overspeed(v, V_CRUISE, False, True, False, False, -0.2))
+    self.assertFalse(in_no_lead_overspeed(v, V_CRUISE, True, True, False, False, -0.2))
+    self.assertFalse(in_no_lead_overspeed(v, V_CRUISE, False, True, True, False, -0.2))
+    self.assertFalse(in_no_lead_overspeed(v, V_CRUISE, False, True, False, True, -0.2))
+    self.assertFalse(in_no_lead_overspeed(v, V_CRUISE, False, False, False, False, -0.2))
+    self.assertFalse(in_no_lead_overspeed(v, V_CRUISE, False, True, False, False, NO_LEAD_HARD_ACCEL))
+    self.assertFalse(in_no_lead_overspeed(V_CRUISE + NO_LEAD_BUFFER, V_CRUISE, False, True, False, False, -0.2))
+
+  def test_overspeed_ref_values(self):
+    self.assertEqual(NO_LEAD_OVS_REF_V, [-0.15, -0.25, -0.8])
+    self.assertAlmostEqual(no_lead_overspeed_ref(V_CRUISE + NO_LEAD_BUFFER, V_CRUISE), -0.15)
+    self.assertAlmostEqual(no_lead_overspeed_ref(V_CRUISE + NO_LEAD_BUFFER + 1.0, V_CRUISE), -0.25)
+    self.assertAlmostEqual(no_lead_overspeed_ref(V_CRUISE + NO_LEAD_BUFFER + 3.0, V_CRUISE), -0.8)
+    self.assertAlmostEqual(no_lead_overspeed_ref(V_CRUISE + NO_LEAD_BUFFER + 0.5, V_CRUISE), -0.20)
+
+  def test_overspeed_integrator_never_winds_below_the_brake_floor(self):
+    from openpilot.common.realtime import DT_CTRL
+    from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+    from opendbc.car.chrysler.values import CarControllerParams
+    cp = SimpleNamespace(longitudinalTuning=SimpleNamespace(kiBP=[0.], kiV=[0.3]), stopAccel=-2.0)
+    cp_sp = SimpleNamespace(enableGasInterceptor=False)
+    limits = (-3.5, 2.0)
+
+    def loc():
+      control = LongControl(cp, cp_sp)
+      control.update(True, cs0, 0.0, False, limits)
+      return control
+
+    cs = SimpleNamespace(aEgo=0.4, vEgo=30.0, brakePressed=False, cruiseState=SimpleNamespace(standstill=False))
+    cs0 = SimpleNamespace(aEgo=0.0, vEgo=30.0, brakePressed=False, cruiseState=SimpleNamespace(standstill=False))
+    control = loc()
+    ref = -0.25
+    ff = max(-0.2, ref)
+    i_min = min(0.0, NO_LEAD_OVS_PI_MIN - ff)
+    for _ in range(4000):
+      control.update(True, cs, -0.2, False, limits, False, False, ref, False)
+      self.assertGreaterEqual(control.pid.i, i_min - 1e-9)
+    self.assertAlmostEqual(control.pid.i, i_min, places=6)
+    self.assertGreaterEqual(control.pid.i, NO_LEAD_OVS_PI_MIN - 1e-9)
+
+    control = loc()
+    control.last_output_accel = CarControllerParams.BRAKE_ENTER_ACCEL
+    held = [control.update(True, cs0, -0.2, False, limits, False, False, -0.2, False) for _ in range(8)]
+    self.assertTrue(all(abs(a - NO_LEAD_OVS_BRAKE_HOLD) < 1e-6 for a in held))
+    back = control.update(True, cs0, -0.2, False, limits, True, False, None, True)
+    self.assertAlmostEqual(back, CarControllerParams.BRAKE_EXIT_ACCEL, places=6)
+
+    control = loc()
+    first = control.update(True, cs0, 0.0, False, limits, True)
+    jumped = control.update(True, cs0, -0.8, False, limits, False, False, -0.8, False)
+    self.assertAlmostEqual(jumped, first - NO_LEAD_SLEW * DT_CTRL, places=6)
 
 
 if __name__ == "__main__":

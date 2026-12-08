@@ -58,6 +58,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.torque_last = None
     # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL (-0.7), left at BRAKE_EXIT_ACCEL (-0.3).
     self.brake_mode = False
+    # Ram HD no-lead overspeed brake: the ACC_DECEL being ramped toward the request, None when not ramping.
+    self.decel_ramp = None
     # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
     self.stop_hold = False
     # Ram HD drag-state torque window (see DRAG_* in values.py). True while the coast request is pinned
@@ -463,12 +465,25 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         torque = p.BRAKE_TORQUE
         # Inside the hysteresis band the request can be above 0, which the safety rejects as ACC_DECEL.
         decel = min(self.accel, 0.0)
+        # Ram HD no-lead overspeed: ramp ACC_DECEL from the measured decel (see NO_LEAD_BRAKE_JERK).
+        set_speed = CC.hudControl.setSpeed
+        ramp_ok = (self.CP.carFingerprint in RAM_HD and not CC.hudControl.leadVisible and set_speed > 0.0 and
+                   not stopping and not self.stop_hold and not self.gov and self.accel > p.NO_LEAD_BRAKE_BYPASS_ACCEL)
+        if ramp_ok and (self.decel_ramp is not None or v_ego - set_speed >= p.DRAG_ENTER_OVERSPEED):
+          if self.decel_ramp is None:
+            self.decel_ramp = min(max(self.a_ego_filt, p.COAST_BRAKE_ACCEL), 0.0)
+          step = p.NO_LEAD_BRAKE_JERK * DT_CTRL
+          self.decel_ramp = float(np.clip(decel, self.decel_ramp - step, self.decel_ramp + step))
+          decel = self.decel_ramp
+        else:
+          self.decel_ramp = None
         gr_max = 4 if self.accel <= p.HARD_BRAKE_DECEL else 0
         # Leaving brake mode ramps up from the hold torque at this speed, not from BRAKE_TORQUE.
         self.torque_last = torque_base(CS.out.vEgo)
         self.drag = False
         self.drag_exit_ramp = False
       else:
+        self.decel_ramp = None
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
         if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
           torque = self._drag_window_torque(torque, accel, v_ego, self.a_ego_filt, CC.hudControl.setSpeed,

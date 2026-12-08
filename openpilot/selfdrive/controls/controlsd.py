@@ -24,7 +24,8 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
-from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long, \
+  in_no_lead_overspeed, no_lead_overspeed_ref, NO_LEAD_OVS_RELEASE
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -142,6 +143,8 @@ class Controls(ControlsExt):
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     in_buffer = False
     gas_windup_ok = False
+    ovs_ref = None
+    ovs_release = False
     if self.no_lead_buffer:
       radar = self.sm['radarState']
       # leadOne only. leadTwo-only blips (a second track with no closest lead) were dropping the buffer.
@@ -150,8 +153,14 @@ class Controls(ControlsExt):
                                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
                                     long_plan.shouldStop)
       gas_windup_ok = buffer_gas_windup_ok(CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
+      v_cruise = CS.vCruise * CV.KPH_TO_MS
+      if in_no_lead_overspeed(CS.vEgo, v_cruise, radar.leadOne.present,
+                              self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
+                              long_plan.shouldStop, long_plan.fcw, long_plan.aTarget):
+        ovs_ref = no_lead_overspeed_ref(CS.vEgo, v_cruise)
+      ovs_release = CS.vEgo - v_cruise <= NO_LEAD_OVS_RELEASE
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-                                            in_buffer, gas_windup_ok))
+                                            in_buffer, gas_windup_ok, ovs_ref, ovs_release))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

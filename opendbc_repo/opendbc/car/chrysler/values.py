@@ -159,6 +159,12 @@ class CarControllerParams:
   # enough. The 0.4 m/s^2 gap keeps a request hovering around the enter threshold from toggling
   # DECEL_REQ, and the old +0.05 exit would have held a light brake through the whole coast band.
   BRAKE_EXIT_ACCEL = -0.3  # m/s^2
+  # Ram HD no-lead overspeed brake (no lead visible, a set speed known, entered at least DRAG_ENTER_OVERSPEED over it,
+  # not stopping): the ACC_DECEL sent starts at the measured decel (aEgo filtered, never below COAST_BRAKE_ACCEL, never
+  # above 0) and moves toward the request at NO_LEAD_BRAKE_JERK instead of stepping. A request at or below
+  # NO_LEAD_BRAKE_BYPASS_ACCEL, a lead, stopping, the stop hold or the creep governor is never ramped.
+  NO_LEAD_BRAKE_JERK = 0.4            # m/s^3
+  NO_LEAD_BRAKE_BYPASS_ACCEL = -1.0   # m/s^2
   # While stopping, the friction brake asks for at least this much decel (unchanged: -0.25).
   STOPPING_BRAKE_ACCEL = -0.25  # m/s^2
   # Below this decel, also send the GR_MAX_REQ=4 stock used at the bottom of the hard stop.
