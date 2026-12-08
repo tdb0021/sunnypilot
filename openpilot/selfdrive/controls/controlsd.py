@@ -144,7 +144,8 @@ class Controls(ControlsExt):
     gas_windup_ok = False
     if self.no_lead_buffer:
       radar = self.sm['radarState']
-      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, radar.leadOne.present or radar.leadTwo.present,
+      # leadOne only. leadTwo-only blips (a second track with no closest lead) were dropping the buffer.
+      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, radar.leadOne.present,
                                     long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise,
                                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
                                     long_plan.shouldStop)

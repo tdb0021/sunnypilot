@@ -129,10 +129,22 @@ class TestNoLeadBuffer(unittest.TestCase):
     v = V_CRUISE + 0.5
     self.assertTrue(buf(v, cruise=False))
     self.assertTrue(buf(V_CRUISE - 0.5, cruise=False))
-    # a lead, a curve/map/speed-limit target, or a planned stop: normal
+    # leadOne, a curve/map/speed-limit target, or a planned stop: normal
     self.assertFalse(buf(v, lead=True))
     self.assertFalse(buf(v, sp_cruise=False))
     self.assertFalse(buf(v, stop=True))
+
+  def test_lead_two_alone_keeps_the_buffer_lead_one_turns_it_off(self):
+    # controlsd passes radar.leadOne.present only. A leadTwo-only blip must not drop the buffer.
+    from pathlib import Path
+    controlsd = Path(__file__).resolve().parents[5] / "selfdrive/controls/controlsd.py"
+    call = [ln for ln in controlsd.read_text().splitlines() if "in_no_lead_buffer(" in ln][0]
+    self.assertIn("radar.leadOne.present,", call)
+    self.assertNotIn("leadTwo", call)
+    v = V_CRUISE + 0.5
+    # has_lead is leadOne.present. leadTwo-only is has_lead False.
+    self.assertTrue(in_no_lead_buffer(v, V_CRUISE, False, True, True, False))
+    self.assertFalse(in_no_lead_buffer(v, V_CRUISE, True, True, True, False))
 
   def test_gas_windup_only_under_the_set_speed(self):
     # unchanged from before the buffer fix: under the set speed (hills, headwind) the PI may still wind up gas;
