@@ -25,7 +25,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long, \
-  in_no_lead_overspeed, no_lead_overspeed_ref, NO_LEAD_OVS_RELEASE
+  in_no_lead_overspeed, no_lead_overspeed_ref, NO_LEAD_OVS_RELEASE, IrrelevantLeadGate
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -47,6 +47,9 @@ class Controls(ControlsExt):
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
     # Ram HD: no PI wind-up inside the no-lead overspeed buffer (needs the SP plan source).
     self.no_lead_buffer = is_ram_hd_long(self.CP)
+    # Far, non-braking lead treated as no lead for the buffer, the PI floor, and the drag rule. Published on carControlSP.
+    self.irrelevant_lead_gate = IrrelevantLeadGate()
+    self.irrelevant_lead = False
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
@@ -147,14 +150,20 @@ class Controls(ControlsExt):
     ovs_release = False
     if self.no_lead_buffer:
       radar = self.sm['radarState']
-      # leadOne only. leadTwo-only blips (a second track with no closest lead) were dropping the buffer.
-      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, radar.leadOne.present,
+      lead = radar.leadOne
+      # leadOne only. leadTwo-only blips were dropping the buffer. A far, non-braking cruise lead is irrelevant.
+      plan_cruise = (long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise and
+                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise)
+      self.irrelevant_lead = self.irrelevant_lead_gate.update(
+        DT_CTRL, lead.present, lead.dRel, CS.vEgo, lead.vRel, lead.aLeadK, plan_cruise)
+      has_lead = lead.present and not self.irrelevant_lead
+      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, has_lead,
                                     long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise,
                                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
                                     long_plan.shouldStop)
       gas_windup_ok = buffer_gas_windup_ok(CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
       v_cruise = CS.vCruise * CV.KPH_TO_MS
-      if in_no_lead_overspeed(CS.vEgo, v_cruise, radar.leadOne.present,
+      if in_no_lead_overspeed(CS.vEgo, v_cruise, has_lead,
                               self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
                               long_plan.shouldStop, long_plan.fcw, long_plan.aTarget):
         ovs_ref = no_lead_overspeed_ref(CS.vEgo, v_cruise)

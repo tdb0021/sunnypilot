@@ -33,6 +33,7 @@ class ControlsExt(ModelStateBase):
 
     self.sm_services_ext = ['radarState', 'selfdriveStateSP']
     self.pm_services_ext = ['carControlSP']
+    self.irrelevant_lead = False
 
   def initialize_lateral_control(self, lac, CI, dt):
     enforce_torque_control = self.params.get_bool("EnforceTorqueControl")
@@ -90,6 +91,8 @@ class ControlsExt(ModelStateBase):
 
     self.get_lead_data(CC_SP.leadOne, sm['radarState'].leadOne)
     self.get_lead_data(CC_SP.leadTwo, sm['radarState'].leadTwo)
+    # Set in Controls.state_control for Ram HD. False leaves the drag rule on today's leadVisible path.
+    CC_SP.irrelevantLead = self.irrelevant_lead
 
     # MADS state
     mads_src = sm['selfdriveStateSP'].mads

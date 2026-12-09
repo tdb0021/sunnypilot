@@ -149,3 +149,40 @@ def in_no_lead_overspeed(v_ego: float, v_cruise: float, has_lead: bool, plan_sp_
 
 def no_lead_overspeed_ref(v_ego: float, v_cruise: float) -> float:
   return float(np.interp(v_ego - (v_cruise + NO_LEAD_BUFFER), NO_LEAD_OVS_REF_BP, NO_LEAD_OVS_REF_V))
+
+
+# A far lead that is not braking and not closing, while the plan is still plain cruise, is ignored by the
+# no-lead buffer, the PI floor, and the overspeed drag rule. It has to stay true for IRRELEVANT_LEAD_ENTER_S
+# before it counts, and any miss (a lead plan, braking, closing, or a closer gap) drops it at once.
+IRRELEVANT_LEAD_GAP_S = 2.0          # s, dRel / vEgo must be greater than this
+IRRELEVANT_LEAD_A_MIN = -0.3         # m/s^2, aLeadK must be above this
+IRRELEVANT_LEAD_VREL_MIN = -0.5      # m/s, vRel (lead - ego) must be at least this
+IRRELEVANT_LEAD_ENTER_S = 1.0        # s the conditions must hold before the gate opens
+IRRELEVANT_LEAD_MIN_V = 0.5          # m/s, below this the time gap is not used
+
+
+def irrelevant_lead_now(present: bool, d_rel: float, v_ego: float, v_rel: float, a_lead: float, plan_cruise: bool) -> bool:
+  """True this frame, before the enter timer. plan_cruise is the longitudinal and sunnypilot targets both being cruise."""
+  if not present or not plan_cruise or v_ego <= IRRELEVANT_LEAD_MIN_V:
+    return False
+  return (d_rel / v_ego > IRRELEVANT_LEAD_GAP_S and a_lead > IRRELEVANT_LEAD_A_MIN and
+          v_rel >= IRRELEVANT_LEAD_VREL_MIN)
+
+
+class IrrelevantLeadGate:
+  """Opens after the conditions hold for IRRELEVANT_LEAD_ENTER_S. Any failed frame closes it immediately."""
+
+  def __init__(self):
+    self.active = False
+    self._held = 0.0
+
+  def update(self, dt: float, present: bool, d_rel: float, v_ego: float, v_rel: float, a_lead: float,
+             plan_cruise: bool) -> bool:
+    if not irrelevant_lead_now(present, d_rel, v_ego, v_rel, a_lead, plan_cruise):
+      self._held = 0.0
+      self.active = False
+    else:
+      self._held += dt
+      if self._held >= IRRELEVANT_LEAD_ENTER_S:
+        self.active = True
+    return self.active

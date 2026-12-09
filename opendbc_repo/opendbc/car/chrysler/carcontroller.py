@@ -486,8 +486,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.decel_ramp = None
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
         if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
+          # irrelevantLead is the far-cruise gate. False keeps today's leadVisible drag behavior.
+          lead_for_drag = CC.hudControl.leadVisible and not CC_SP.irrelevantLead
           torque = self._drag_window_torque(torque, accel, v_ego, self.a_ego_filt, CC.hudControl.setSpeed,
-                                            CC.hudControl.leadVisible)
+                                            lead_for_drag)
         else:
           self.drag = False
           self.drag_exit_ramp = False

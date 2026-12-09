@@ -11,8 +11,9 @@ from opendbc.car.chrysler.values import CAR, CarControllerParams
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
   NO_LEAD_BUFFER, NO_LEAD_COAST_ACCEL, NO_LEAD_HARD_ACCEL, NO_LEAD_OVERSPEED_ACCEL, NO_LEAD_RAMP,
   NO_LEAD_PI_FLOOR, NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_OVS_PI_MIN, NO_LEAD_OVS_REF_V, NO_LEAD_SLEW,
-  buffer_gas_windup_ok, in_no_lead_buffer, in_no_lead_overspeed, is_ram_hd_long, no_lead_buffer_integrator,
-  no_lead_overspeed_ref, limit_no_lead_decel, no_lead_min_accel,
+  IRRELEVANT_LEAD_ENTER_S, IRRELEVANT_LEAD_GAP_S,
+  IrrelevantLeadGate, buffer_gas_windup_ok, in_no_lead_buffer, in_no_lead_overspeed, irrelevant_lead_now,
+  is_ram_hd_long, no_lead_buffer_integrator, no_lead_overspeed_ref, limit_no_lead_decel, no_lead_min_accel,
 )
 
 V_CRUISE = 29.0  # 65 mph
@@ -137,14 +138,12 @@ class TestNoLeadBuffer(unittest.TestCase):
     self.assertFalse(buf(v, stop=True))
 
   def test_lead_two_alone_keeps_the_buffer_lead_one_turns_it_off(self):
-    # controlsd passes radar.leadOne.present only. A leadTwo-only blip must not drop the buffer.
+    # controlsd passes leadOne and not the irrelevant-lead gate. leadTwo is not part of that gate.
     from pathlib import Path
-    controlsd = Path(__file__).resolve().parents[5] / "selfdrive/controls/controlsd.py"
-    call = [ln for ln in controlsd.read_text().splitlines() if "in_no_lead_buffer(" in ln][0]
-    self.assertIn("radar.leadOne.present,", call)
-    self.assertNotIn("leadTwo", call)
+    text = (Path(__file__).resolve().parents[5] / "selfdrive/controls/controlsd.py").read_text()
+    self.assertIn("has_lead = lead.present and not self.irrelevant_lead", text)
+    self.assertNotIn("leadTwo.present", text)
     v = V_CRUISE + 0.5
-    # has_lead is leadOne.present. leadTwo-only is has_lead False.
     self.assertTrue(in_no_lead_buffer(v, V_CRUISE, False, True, True, False))
     self.assertFalse(in_no_lead_buffer(v, V_CRUISE, True, True, True, False))
 
@@ -188,6 +187,39 @@ class TestNoLeadBuffer(unittest.TestCase):
     self.assertEqual(f(0.3, 0.29, -1.5), 0.29)
     self.assertEqual(f(0.001, -0.002, -1.5), 0.0)
     self.assertEqual(f(-0.14, -0.15, -1.2), -0.14)
+
+
+class TestIrrelevantLead(unittest.TestCase):
+  # 55 mph, 80 m ahead is a 3.2 s gap. +0.4 mph is the route 5a overspeed that was dragging.
+  V = 55.2 * 0.44704
+  D = 80.0
+
+  def test_raw_conditions(self):
+    self.assertTrue(irrelevant_lead_now(True, self.D, self.V, 0.0, 0.0, True))
+    self.assertFalse(irrelevant_lead_now(False, self.D, self.V, 0.0, 0.0, True))
+    self.assertFalse(irrelevant_lead_now(True, self.D, self.V, 0.0, 0.0, False))  # plan source is a lead or e2e
+    self.assertFalse(irrelevant_lead_now(True, self.V * IRRELEVANT_LEAD_GAP_S, self.V, 0.0, 0.0, True))  # gap == 2 s
+    self.assertFalse(irrelevant_lead_now(True, self.D, self.V, 0.0, -0.3, True))  # braking
+    self.assertFalse(irrelevant_lead_now(True, self.D, self.V, -0.5 - 1e-3, 0.0, True))  # closing
+
+  def test_enters_after_one_second_and_drops_immediately(self):
+    gate = IrrelevantLeadGate()
+    dt = 0.01
+    n_enter = int(IRRELEVANT_LEAD_ENTER_S / dt)
+    for _ in range(n_enter - 1):
+      self.assertFalse(gate.update(dt, True, self.D, self.V, 0.0, 0.0, True))
+    self.assertTrue(gate.update(dt, True, self.D, self.V, 0.0, 0.0, True))
+    # a lead plan, a brake, or closing drops it on that frame
+    self.assertFalse(gate.update(dt, True, self.D, self.V, 0.0, 0.0, False))
+    self.assertFalse(gate.active)
+    for _ in range(n_enter):
+      gate.update(dt, True, self.D, self.V, 0.0, 0.0, True)
+    self.assertTrue(gate.active)
+    self.assertFalse(gate.update(dt, True, self.D, self.V, 0.0, -0.4, True))
+    for _ in range(n_enter):
+      gate.update(dt, True, self.D, self.V, 0.2, 0.0, True)
+    self.assertTrue(gate.active)
+    self.assertFalse(gate.update(dt, True, self.D, self.V, -1.0, 0.0, True))
 
 
 class TestNoLeadOverspeed(unittest.TestCase):

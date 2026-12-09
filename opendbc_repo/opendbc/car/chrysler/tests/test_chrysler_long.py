@@ -405,6 +405,41 @@ class TestChryslerLongitudinal(unittest.TestCase):
           out.append(((dat[4] >> 4) & 0x7, raw_decel * 0.004885 - 16.0, raw_trq * 0.25 - 500.0))
     return out
 
+  def test_far_cruise_lead_does_not_drag_a_small_overspeed(self):
+    # Route 5a: +0.4 mph over 55 with a far non-braking lead. Lead-present drag fired; the no-lead rule would not.
+    p = CarControllerParams
+    vego = 55.2 * 0.44704
+    CI, CC = self._long_ci(vego)
+    CC.hudControl.setSpeed = vego - 0.4 * 0.44704
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = -0.5  # raw torque is past the -35 Nm lead-drag entry, still above the friction brake
+    held = structs.CarControlSP()
+    seq = []
+    for _ in range(8):
+      _, sends = CI.apply(CC.as_reader(), held, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4:
+          raw_trq = ((dat[0] & 0x1F) << 8) | dat[1]
+          seq.append(raw_trq * 0.25 - 500.0)
+    self.assertTrue(seq)
+    self.assertTrue(all(t == p.COAST_TORQUE_FLOOR for t in seq))
+    # Same request with the far-lead gate open: the no-lead rule only drags above 3 mph over, so this stays at the -8 floor.
+    CI, CC = self._long_ci(vego)
+    CC.hudControl.setSpeed = vego - 0.4 * 0.44704
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = -0.5
+    ignored = structs.CarControlSP(irrelevantLead=True)
+    seq = []
+    for _ in range(8):
+      _, sends = CI.apply(CC.as_reader(), ignored, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4:
+          raw_trq = ((dat[0] & 0x1F) << 8) | dat[1]
+          seq.append(raw_trq * 0.25 - 500.0)
+    self.assertTrue(seq)
+    self.assertTrue(all(abs(t - p.DRAG_WINDOW_FLOOR) < 0.3 for t in seq))
+    self.assertFalse(CI.CC.drag)
+
   def test_no_lead_overspeed_decel_ramps_from_measured_and_bypasses(self):
     from opendbc.car import DT_CTRL
     p = CarControllerParams
