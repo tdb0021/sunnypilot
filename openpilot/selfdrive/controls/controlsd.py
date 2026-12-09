@@ -2,7 +2,7 @@
 import math
 from numbers import Number
 
-from openpilot.cereal import log
+from openpilot.cereal import custom, log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
@@ -18,11 +18,14 @@ from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import buffer_gas_windup_ok, in_no_lead_buffer, is_ram_hd_long, \
+  in_no_lead_overspeed, no_lead_overspeed_ref, NO_LEAD_OVS_RELEASE, IrrelevantLeadGate
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -42,10 +45,16 @@ class Controls(ControlsExt):
     ControlsExt.__init__(self, self.CP, self.params)
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
+    # Ram HD: no PI wind-up inside the no-lead overspeed buffer (needs the SP plan source).
+    self.no_lead_buffer = is_ram_hd_long(self.CP)
+    # Far, non-braking lead treated as no lead for the buffer, the PI floor, and the drag rule. Published on carControlSP.
+    self.irrelevant_lead_gate = IrrelevantLeadGate()
+    self.irrelevant_lead = False
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext,
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext +
+                                  (['longitudinalPlanSP'] if self.no_lead_buffer else []),
                                   poll='selfdriveState')
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
 
@@ -91,7 +100,7 @@ class Controls(ControlsExt):
     self.curvature = -self.VM.calc_curvature(steer_angle_without_offset, CS.vEgo, lp.roll)
 
     # Update Torque Params
-    if self.CP.lateralTuning.which() == 'torque':
+    if isinstance(self.LaC, (LatControlTorque, LatControlTorqueV0)):
       torque_params = self.sm['lateralTorqueParameters']
       if self.sm.all_checks(['lateralTorqueParameters']) and torque_params.useParams:
         self.LaC.update_torque_parameters(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
@@ -135,7 +144,32 @@ class Controls(ControlsExt):
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
-    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    in_buffer = False
+    gas_windup_ok = False
+    ovs_ref = None
+    ovs_release = False
+    if self.no_lead_buffer:
+      radar = self.sm['radarState']
+      lead = radar.leadOne
+      # leadOne only. leadTwo-only blips were dropping the buffer. A far, non-braking cruise lead is irrelevant.
+      plan_cruise = (long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise and
+                     self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise)
+      self.irrelevant_lead = self.irrelevant_lead_gate.update(
+        DT_CTRL, lead.present, lead.dRel, CS.vEgo, lead.vRel, lead.aLeadK, plan_cruise)
+      has_lead = lead.present and not self.irrelevant_lead
+      in_buffer = in_no_lead_buffer(CS.vEgo, CS.vCruise * CV.KPH_TO_MS, has_lead,
+                                    long_plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.cruise,
+                                    self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
+                                    long_plan.shouldStop)
+      gas_windup_ok = buffer_gas_windup_ok(CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
+      v_cruise = CS.vCruise * CV.KPH_TO_MS
+      if in_no_lead_overspeed(CS.vEgo, v_cruise, has_lead,
+                              self.sm['longitudinalPlanSP'].longitudinalPlanSource == custom.LongitudinalPlanSP.LongitudinalPlanSource.cruise,
+                              long_plan.shouldStop, long_plan.fcw, long_plan.aTarget):
+        ovs_ref = no_lead_overspeed_ref(CS.vEgo, v_cruise)
+      ovs_release = CS.vEgo - v_cruise <= NO_LEAD_OVS_RELEASE
+    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
+                                            in_buffer, gas_windup_ok, ovs_ref, ovs_release))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

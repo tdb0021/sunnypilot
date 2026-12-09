@@ -54,6 +54,17 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
 
+def get_res_sets_speed(CP) -> bool:
+  """Ram HD with openpilot long: RES+ with no saved set speed engages at the current speed, like SET."""
+  return CP.brand == "chrysler" and CP.carFingerprint == "RAM_HD_5TH_GEN" and CP.openpilotLongitudinalControl
+
+
+def resume_blocked(CP, CS, res_sets_speed: bool) -> bool:
+  """Block resume if cruise never previously enabled (no saved set speed), unless res_sets_speed."""
+  resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
+  return not CP.pcmCruise and CS.vCruise > 250 and resume_pressed and not res_sets_speed
+
+
 class SelfdriveD:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
@@ -76,6 +87,8 @@ class SelfdriveD:
       self.CP_SP = CP_SP
 
     self.car_events = CarEvents(self.CP)
+    # Ram HD long: RES+ with no saved speed acts as SET (initialize_v_cruise then sets the current speed)
+    self.res_sets_speed = get_res_sets_speed(self.CP)
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -116,6 +129,7 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -145,6 +159,7 @@ class SelfdriveD:
       self.params
     )
     self.recalibrating_seen = False
+    self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
@@ -164,9 +179,9 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and openpilot_enabled:
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
@@ -241,8 +256,7 @@ class SelfdriveD:
       return
 
     # Block resume if cruise never previously enabled
-    resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
-    if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
+    if resume_blocked(self.CP, CS, self.res_sets_speed):
       self.events.add(EventName.resumeBlocked)
 
     # Handle DM
@@ -290,6 +304,12 @@ class SelfdriveD:
         (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
+
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      if not self.startup_cruise_checked:
+        self.startup_cruise_checked = True
+        if CS.cruiseState.enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+          self.events.add(EventName.startupCruiseCanceled)
 
     # Create events for temperature, disk space, and memory
     if self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated:
