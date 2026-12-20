@@ -120,6 +120,14 @@ void Panda::send_heartbeat(bool engaged, bool engaged_mads) {
 }
 
 
+void Panda::set_can_speed_kbps(uint16_t bus, uint16_t speed) {
+  handle->control_write(0xde, bus, (uint16_t)(speed * 10U));
+}
+
+void Panda::set_obd_multiplexing(bool enable) {
+  handle->control_write(0xdb, enable ? 1U : 0U, 0);
+}
+
 void Panda::set_can_fd_auto(uint16_t bus, bool enabled) {
   handle->control_write(0xe8, bus, enabled);
 }

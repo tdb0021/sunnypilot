@@ -84,6 +84,71 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
   panda_->set_safety_model(safety_model, safety_param);
 }
 
+// Ram HD CAN-IHS tap. Bus 1 (CAN2) is switched onto the comma power RJ45 CAN pins and run at
+// 125 kbps, but only once the Ram HD car safety mode is active. Every panda safety-mode change
+// resets the OBD mux to normal, so this is re-checked at 10 Hz.
+// Set false to restore stock behavior.
+static const bool RAM_HD_CAN_IHS_LISTEN = true;
+static const uint16_t CAN_IHS_BUS = 1U;
+static const uint16_t CAN_IHS_SPEED_KBPS = 125U;
+static const uint16_t CHRYSLER_SAFETY_PARAM_RAM_HD = 2U;
+
+void PandaSafety::updateCanIhsListen() {
+  if (!RAM_HD_CAN_IHS_LISTEN) {
+    return;
+  }
+  auto health_opt = panda_->get_state();
+  if (!health_opt) {
+    return;
+  }
+  const health_t health = *health_opt;
+  const bool car_safety = health.safety_mode_pkt == (uint8_t)cereal::CarParams::SafetyModel::CHRYSLER;
+  const bool ram_hd = (health.safety_param_pkt & CHRYSLER_SAFETY_PARAM_RAM_HD) != 0U;
+
+  if (!(safety_configured_ && car_safety && ram_hd)) {
+    // Fingerprinting (ELM327), offroad (NO_OUTPUT), etc: put bus 1 back on the harness pins at
+    // the default 500 kbps, as stock.
+    if (can_ihs_listen_) {
+      panda_->set_obd_multiplexing(false);
+      can_ihs_listen_ = false;
+    }
+    if (can_ihs_speed_set_) {
+      panda_->set_can_speed_kbps(CAN_IHS_BUS, 500U);
+      can_ihs_speed_set_ = false;
+    }
+    return;
+  }
+
+  // 1) set 125 kbps while bus 1 is still on the (unused) harness pins
+  auto can_opt = panda_->get_can_state(CAN_IHS_BUS);
+  if (!can_opt) {
+    return;
+  }
+  if (can_opt->can_speed != CAN_IHS_SPEED_KBPS) {
+    panda_->set_can_speed_kbps(CAN_IHS_BUS, CAN_IHS_SPEED_KBPS);
+    can_ihs_speed_set_ = true;
+    can_ihs_listen_ = false;  // re-assert the mux below
+  }
+
+  // 2) then connect bus 1 to the comma power RJ45 CAN pins (CAN-IHS). 0xdb does not change the
+  // safety mode, so Chrysler safety (and its TX whitelist) stays in place.
+  // The panda resets the mux to normal whenever it re-applies its safety mode: harness orientation
+  // change (main.c tick), or a panda reboot (uptime goes backwards). Re-assert on those.
+  const bool reinit = (health.car_harness_status_pkt != can_ihs_last_harness_) ||
+                      (health.safety_param_pkt != can_ihs_last_safety_param_) ||
+                      (health.uptime_pkt < can_ihs_last_uptime_);
+  can_ihs_last_harness_ = health.car_harness_status_pkt;
+  can_ihs_last_safety_param_ = health.safety_param_pkt;
+  can_ihs_last_uptime_ = health.uptime_pkt;
+  if (!can_ihs_listen_ || reinit) {
+    panda_->set_obd_multiplexing(true);
+    if (!can_ihs_listen_) {
+      LOGW("Ram HD CAN-IHS listen: bus 1 at 125 kbps, OBD mux on");
+    }
+    can_ihs_listen_ = true;
+  }
+}
+
 bool PandaSafety::getOffroadMode() {
   auto offroad_mode = params_.getBool("OffroadMode");
   return offroad_mode;

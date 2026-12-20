@@ -27,6 +27,9 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 
 REPLAY = "REPLAY" in os.environ
 
+# Ram HD: comma power RJ45 CAN pins are tapped into CAN-IHS (125 kbps). False = stock OBD behavior.
+RAM_HD_CAN_IHS_LISTEN = True
+
 EventName = log.OnroadEvent.EventName
 
 # forward
@@ -35,6 +38,11 @@ carlog.addHandler(ForwardingHandler(cloudlog))
 
 def obd_callback(params: Params) -> ObdCallback:
   def set_obd_multiplexing(obd_multiplexing: bool):
+    # Ram HD CAN-IHS tap: the comma power RJ45 CAN pins are wired to CAN-IHS (125 kbps), so never
+    # connect panda bus 1 to them for the VIN/FW queries (500 kbps, ELM327 allows diagnostic TX).
+    # pandad connects bus 1 to those pins only after the car safety mode is set.
+    if RAM_HD_CAN_IHS_LISTEN and obd_multiplexing:
+      return
     if params.get_bool("ObdMultiplexingEnabled") != obd_multiplexing:
       cloudlog.warning(f"Setting OBD multiplexing to {obd_multiplexing}")
       params.remove("ObdMultiplexingChanged")
