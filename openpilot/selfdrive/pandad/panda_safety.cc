@@ -33,12 +33,13 @@ void PandaSafety::configureSafetyMode(bool is_onroad) {
   }
 }
 
-// True when the Ram HD CAN-IHS listener should stay up offroad: the device is offroad and the panda is still in the
-// Ram HD Chrysler safety mode that was configured onroad. pandad then skips the offroad switch to NO_OUTPUT and
+// True when the Ram HD CAN-IHS listener should stay up: ignition is off or the device is offroad, and the panda is
+// still in the Ram HD Chrysler safety mode that was configured onroad. Ignition can drop while deviceState.started
+// is still true, so is_onroad alone must not block keep-alive. pandad then skips the switch to NO_OUTPUT and
 // keeps panda power save off (power save disables the CAN transceivers and bus 1 RX).
 bool PandaSafety::keepCanIhsOffroad(bool is_onroad) {
   can_ihs_keep_offroad_ = false;
-  if (!RAM_HD_CAN_IHS_LISTEN || is_onroad || !safety_configured_) {
+  if (!RAM_HD_CAN_IHS_LISTEN || !safety_configured_) {
     return false;
   }
   auto health_opt = panda_->get_state();
@@ -46,6 +47,11 @@ bool PandaSafety::keepCanIhsOffroad(bool is_onroad) {
     return false;
   }
   const health_t health = *health_opt;
+  const bool ignition_on = (health.flags_pkt & (HEALTH_FLAG_IGNITION_LINE | HEALTH_FLAG_IGNITION_CAN)) != 0U;
+  if (is_onroad && ignition_on) {
+    can_ihs_keep_offroad_ = false;
+    return false;
+  }
   const bool car_safety = health.safety_mode_pkt == (uint8_t)cereal::CarParams::SafetyModel::CHRYSLER;
   const bool ram_hd = (health.safety_param_pkt & CHRYSLER_SAFETY_PARAM_RAM_HD) != 0U;
   can_ihs_keep_offroad_ = car_safety && ram_hd;
