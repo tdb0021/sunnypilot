@@ -54,10 +54,25 @@
 #define CHRYSLER_RAM_HD_TRACTION_BUTTON  0x00  // Placeholder, does not exist
 #define CHRYSLER_RAM_HD_Center_Stack_2   0x28AU
 
+// Ram HD CAN-IHS (125 kbps) is on panda bus 1 through the OBD mux (comma power RJ45 CAN pins).
+// Body frames on bus 1 only, exact ID and length. check_relay stays false: the truck itself sends these IDs on
+// bus 1, and a relay check would flag a relay malfunction and block all TX. None of these IDs is a CAN-C
+// actuation message, so chrysler_tx_hook does not tie them to controls_allowed (allowed in Park, unengaged, offroad).
+#define CHRYSLER_RAM_HD_CAN_IHS_BUS 1U
+#define CHRYSLER_RAM_HD_IHS_TX_MSGS                                          \
+  {0x2B0U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 3, .check_relay = false},  /* mirror fold/unfold */  \
+  {0x243U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 6, .check_relay = false},  /* touchscreen tap (camera test) */ \
+  {0x2DFU, CHRYSLER_RAM_HD_CAN_IHS_BUS, 8, .check_relay = false},  /* camera view status (camera test) */ \
+  {0x380U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 8, .check_relay = false},  /* camera display (camera test) */ \
+  {0x3A0U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 8, .check_relay = false},  /* camera display (camera test) */ \
+  {0x302U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 8, .check_relay = false},  /* camera display (camera test) */ \
+  {0x2A0U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 6, .check_relay = false},  /* camera display (camera test) */
+
 #ifdef ALLOW_DEBUG
 #define CHRYSLER_RAM_HD_COMMON_TX_MSGS                       \
   {CHRYSLER_RAM_HD_LKAS_COMMAND, 0, 8, .check_relay = true}, \
-  {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},
+  {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},       \
+  CHRYSLER_RAM_HD_IHS_TX_MSGS
 #endif
 
 typedef struct {

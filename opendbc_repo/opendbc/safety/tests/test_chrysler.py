@@ -120,6 +120,60 @@ class TestChryslerRamDTSafety(TestChryslerSafety):
   def _lkas_button_msg(self, enabled):
     values = {"LKAS_Button": enabled}
     return self.packer.make_can_msg_safety("Center_Stack_2", 0, values)
+
+
+class ChryslerRamHDCanIhsBodyTxBase:
+  """Ram HD CAN-IHS body TX on bus 1 (mirrors 0x2B0, camera test IDs). Exact addr/bus/len, allowed while disengaged."""
+  IHS_BODY_TX = [(0x2B0, 3), (0x243, 6), (0x2DF, 8), (0x380, 8), (0x3A0, 8), (0x302, 8), (0x2A0, 6)]
+
+  def test_can_ihs_body_tx_allowed_on_bus_1_while_disengaged(self):
+    self.safety.set_controls_allowed(0)
+    for addr, length in self.IHS_BODY_TX:
+      self.assertTrue(self._tx(common.make_msg(1, addr, length)), f"{addr=:#x} {length=}")
+    self.safety.set_controls_allowed(1)
+    for addr, length in self.IHS_BODY_TX:
+      self.assertTrue(self._tx(common.make_msg(1, addr, length)), f"{addr=:#x} {length=}")
+
+  def test_can_ihs_body_tx_blocked_on_other_buses_or_wrong_len(self):
+    for controls in (0, 1):
+      self.safety.set_controls_allowed(controls)
+      for addr, length in self.IHS_BODY_TX:
+        for bus in (0, 2, 3):
+          self.assertFalse(self._tx(common.make_msg(bus, addr, length)), f"{addr=:#x} {bus=}")
+        for bad_len in range(9):
+          if bad_len != length:
+            self.assertFalse(self._tx(common.make_msg(1, addr, bad_len)), f"{addr=:#x} {bad_len=}")
+
+  def test_can_ihs_body_rx_does_not_flag_relay_malfunction(self):
+    # the truck itself sends these IDs on bus 1 (manual mirror fold, touchscreen taps)
+    self.safety.set_timer(3_000_000)
+    for addr, length in self.IHS_BODY_TX:
+      self._rx(common.make_msg(1, addr, length))
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.get_relay_malfunction())
+    for addr, length in self.IHS_BODY_TX:
+      self.assertTrue(self._tx(common.make_msg(1, addr, length)))
+
+  def test_can_ihs_body_tx_blocked_in_no_output_silent_elm327(self):
+    # offroad NO_OUTPUT (Option A keeps Chrysler instead), SILENT and fingerprinting ELM327 must still block body TX
+    from opendbc.car.structs import CarParams
+    try:
+      for mode in (CarParams.SafetyModel.noOutput, CarParams.SafetyModel.silent, CarParams.SafetyModel.elm327):
+        self.assertEqual(0, self.safety.set_safety_hooks(mode, 0))
+        for controls in (0, 1):
+          self.safety.set_controls_allowed(controls)
+          for addr, length in self.IHS_BODY_TX:
+            for bus in range(4):
+              self.assertFalse(self._tx(common.make_msg(bus, addr, length)), f"{mode=} {addr=:#x} {bus=}")
+    finally:
+      self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+
+  def test_can_c_actuation_still_blocked_when_disengaged(self):
+    self.safety.set_controls_allowed(0)
+    self.assertFalse(self._tx(common.make_msg(0, 0x276, 8)))
+    self.assertFalse(self._tx(common.make_msg(0, 0x1F4, 8)))
+
+
 class ChryslerRamHDButtonFilterBase:
   """Ram HD wheel buttons, as seen by the DASM on bus 2.
 
@@ -167,13 +221,13 @@ class ChryslerRamHDButtonFilterBase:
     self.assertFalse(self._tx(common.make_msg(2, self.BUTTON_ADDR, 2, b"\x00\x00")))
 
 
-class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, TestChryslerSafety):
+class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, ChryslerRamHDCanIhsBodyTxBase, TestChryslerSafety):
   DBC = "chrysler_ram_hd_generated"
   FILTER_ACTIVE = False
 
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_HD
 
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23A, 2]]
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23A, 2], [0x2DF, 1], [0x380, 1], [0x3A0, 1], [0x302, 1]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275)}
   FWD_BLACKLISTED_ADDRS = {2: [0x275, 0x276]}
 
@@ -196,7 +250,7 @@ class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, TestChryslerSafety)
 
 
 class TestChryslerRamHDAltButtonSafety(TestChryslerRamHDSafety):
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2]]
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2], [0x2DF, 1], [0x380, 1], [0x3A0, 1], [0x302, 1]]
   BUTTON_ADDR = 0x23B
   OTHER_BUTTON_ADDR = 0x23A
 
@@ -554,7 +608,7 @@ class TestChryslerRamDTLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
 
 
 class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChryslerRamHDSafety):
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23A, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23A, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0], [0x2DF, 1], [0x380, 1], [0x3A0, 1], [0x302, 1]]
   # The wheel buttons (0x23A, bus 0) are not forwarded to the DASM on bus 2 in long: openpilot re-sends them.
   RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23A,)}
   FWD_BLACKLISTED_ADDRS = {0: [0x23A], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
@@ -566,7 +620,7 @@ class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
 
 
 class TestChryslerRamHDAltButtonLongitudinalSafety(TestChryslerRamHDLongitudinalSafety):
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0], [0x2DF, 1], [0x380, 1], [0x3A0, 1], [0x302, 1]]
   RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23B,)}
   FWD_BLACKLISTED_ADDRS = {0: [0x23B], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
   BUTTON_MSG = "CRUISE_BUTTONS_ALT"

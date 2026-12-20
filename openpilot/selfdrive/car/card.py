@@ -117,7 +117,21 @@ class Car:
       fixed_fingerprint = (self.params.get("CarPlatformBundle") or {}).get("platform", None)
       init_params_list_sp = sunnypilot_interfaces.initialize_params(self.params)
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
+      can_recv_fp, can_send_fp = self.can_callbacks
+      if RAM_HD_CAN_IHS_LISTEN:
+        # Ram HD CAN-IHS tap: while uncached fingerprinting runs, panda bus 1 may already be on the 125 kbps
+        # CAN-IHS pins (left there by a previous onroad session) and the ECU-presence scan sends tester-present
+        # frames on bus 1 at 500 kbps timing (0x746 answered). Drop bus 1 sends for fingerprinting only;
+        # car control keeps the unfiltered callback.
+        fp_send = can_send_fp
+
+        def can_send_no_bus1(msgs: list[CanData]) -> None:
+          msgs = [m for m in msgs if m.src != 1]
+          if msgs:
+            fp_send(msgs)
+
+        can_send_fp = can_send_no_bus1
+      self.CI = get_car(can_recv_fp, can_send_fp, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
                         fixed_fingerprint, init_params_list_sp, is_release_sp)
       sunnypilot_interfaces.setup_interfaces(self.CI, self.params)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP, self.CI.CP_SP)

@@ -2,6 +2,15 @@
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/swaglog.h"
 
+// Ram HD CAN-IHS tap. Bus 1 (CAN2) is switched onto the comma power RJ45 CAN pins and run at
+// 125 kbps, but only once the Ram HD car safety mode is active. Every panda safety-mode change
+// resets the OBD mux to normal, so this is re-checked at 10 Hz.
+// Set false to restore stock behavior.
+static const bool RAM_HD_CAN_IHS_LISTEN = true;
+static const uint16_t CAN_IHS_BUS = 1U;
+static const uint16_t CAN_IHS_SPEED_KBPS = 125U;
+static const uint16_t CHRYSLER_SAFETY_PARAM_RAM_HD = 2U;
+
 void PandaSafety::configureSafetyMode(bool is_onroad) {
   if (is_onroad && !safety_configured_) {
     updateMultiplexingMode();
@@ -14,10 +23,33 @@ void PandaSafety::configureSafetyMode(bool is_onroad) {
       safety_configured_ = true;
     }
   } else if (!is_onroad) {
-    initialized_ = false;
-    safety_configured_ = false;
-    log_once_ = false;
+    // Ram HD CAN-IHS (Option A): keep the Ram HD Chrysler safety configuration across the offroad transition so
+    // bus 1 stays on CAN-IHS and body TX (bus 1 allowlist only) stays possible while parked.
+    if (!(RAM_HD_CAN_IHS_LISTEN && can_ihs_keep_offroad_ && safety_configured_)) {
+      initialized_ = false;
+      safety_configured_ = false;
+      log_once_ = false;
+    }
   }
+}
+
+// True when the Ram HD CAN-IHS listener should stay up offroad: the device is offroad and the panda is still in the
+// Ram HD Chrysler safety mode that was configured onroad. pandad then skips the offroad switch to NO_OUTPUT and
+// keeps panda power save off (power save disables the CAN transceivers and bus 1 RX).
+bool PandaSafety::keepCanIhsOffroad(bool is_onroad) {
+  can_ihs_keep_offroad_ = false;
+  if (!RAM_HD_CAN_IHS_LISTEN || is_onroad || !safety_configured_) {
+    return false;
+  }
+  auto health_opt = panda_->get_state();
+  if (!health_opt) {
+    return false;
+  }
+  const health_t health = *health_opt;
+  const bool car_safety = health.safety_mode_pkt == (uint8_t)cereal::CarParams::SafetyModel::CHRYSLER;
+  const bool ram_hd = (health.safety_param_pkt & CHRYSLER_SAFETY_PARAM_RAM_HD) != 0U;
+  can_ihs_keep_offroad_ = car_safety && ram_hd;
+  return can_ihs_keep_offroad_;
 }
 
 void PandaSafety::updateMultiplexingMode() {
@@ -83,15 +115,6 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
   panda_->set_alternative_experience(alternative_experience, safety_param_sp);
   panda_->set_safety_model(safety_model, safety_param);
 }
-
-// Ram HD CAN-IHS tap. Bus 1 (CAN2) is switched onto the comma power RJ45 CAN pins and run at
-// 125 kbps, but only once the Ram HD car safety mode is active. Every panda safety-mode change
-// resets the OBD mux to normal, so this is re-checked at 10 Hz.
-// Set false to restore stock behavior.
-static const bool RAM_HD_CAN_IHS_LISTEN = true;
-static const uint16_t CAN_IHS_BUS = 1U;
-static const uint16_t CAN_IHS_SPEED_KBPS = 125U;
-static const uint16_t CHRYSLER_SAFETY_PARAM_RAM_HD = 2U;
 
 void PandaSafety::updateCanIhsListen() {
   if (!RAM_HD_CAN_IHS_LISTEN) {
