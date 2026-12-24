@@ -69,9 +69,17 @@
   {0x2A0U, CHRYSLER_RAM_HD_CAN_IHS_BUS, 6, .check_relay = false},  /* camera display (camera test) */
 
 #ifdef ALLOW_DEBUG
+// TEMP TEST: parked Ram HD blinker testing. 0x318 is STEERING_LEVERS (SCCM broadcasts it on bus 0
+// at ~10 Hz, so check_relay stays false). 0x620 is the FCA BCM UDS physical request (responses on 0x504).
+// Neither ID is handled in chrysler_tx_hook, so they are not tied to controls_allowed.
+#define CHRYSLER_RAM_HD_PARKED_TEST_TX_MSGS                  \
+  {0x318U, 0, 8, .check_relay = false},                     \
+  {0x620U, 0, 8, .check_relay = false},
+
 #define CHRYSLER_RAM_HD_COMMON_TX_MSGS                       \
   {CHRYSLER_RAM_HD_LKAS_COMMAND, 0, 8, .check_relay = true}, \
   {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},       \
+  CHRYSLER_RAM_HD_PARKED_TEST_TX_MSGS                       \
   CHRYSLER_RAM_HD_IHS_TX_MSGS
 #endif
 

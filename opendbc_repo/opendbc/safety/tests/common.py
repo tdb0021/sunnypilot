@@ -1140,6 +1140,10 @@ class SafetyTest(SafetyTestBase):
               continue
             if attr.startswith('TestChryslerRamHD') and current_test.startswith('TestChryslerRamHD'):
               continue
+            # TEMP TEST: Ram HD parked blinker firmware allows BCM UDS 0x620 on bus 0.
+            # ELM327 also lists 0x620 as a diagnostic address.
+            if attr == 'TestElm327' and current_test.startswith('TestChryslerRamHD'):
+              tx = [m for m in tx if m != [0x620, 0]]
             if attr.startswith('TestChryslerRamDT') and current_test.startswith('TestChryslerRamDT'):
               continue
             # Pacifica stock and longitudinal share the lateral TX addresses.
