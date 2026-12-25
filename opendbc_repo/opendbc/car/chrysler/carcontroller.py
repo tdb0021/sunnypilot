@@ -5,6 +5,9 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
+from opendbc.car.chrysler.ram_hd_blinker_test import (
+  STEERING_LEVERS_ADDR, STEERING_LEVERS_BUS, blinker_payload, consume_trigger, discard_trigger, gates_ok, parked,
+)
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
@@ -80,6 +83,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.gov_fallback = False
     self.gov_still = 0.0
     self.gov_ref = 0.0
+    # TEMP TEST: parked 0x318 blinker one-shot. Drop a leftover trigger so it cannot survive restart.
+    discard_trigger()
+    self.blinker_test_side = None
+    self.blinker_test_remaining = 0
     # Lead distance low-passed (CREEP_GOV_GAP_TAU), None without a lead; raw distances over the hold.
     self.gap_filt = None
     self.hold_gaps = deque(maxlen=round(CarControllerParams.CREEP_GOV_REF_TIME / DT_CTRL))
@@ -175,6 +182,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
 
+    can_sends.extend(self._ram_hd_blinker_test(CS, now_nanos))
+
     self.frame += 1
 
     new_actuators = CC.actuators.as_builder()
@@ -183,6 +192,38 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     new_actuators.accel = self.accel
 
     return new_actuators, can_sends
+
+  def _ram_hd_blinker_test(self, CS, now_nanos):
+    """TEMP TEST: append at most one parked 0x318 frame. Does not touch LKAS/DAS output."""
+    if self.CP.carFingerprint not in RAM_HD:
+      discard_trigger()
+      self.blinker_test_remaining = 0
+      return []
+
+    trigger = consume_trigger()
+    if trigger is not None:
+      side, count = trigger
+      live = CS.steering_levers_dat
+      if gates_ok(CS, live, CS.steering_levers_nanos, now_nanos):
+        self.blinker_test_side = side
+        self.blinker_test_remaining = count
+      else:
+        self.blinker_test_side = None
+        self.blinker_test_remaining = 0
+
+    if self.blinker_test_remaining <= 0:
+      return []
+    if not parked(CS):
+      self.blinker_test_remaining = 0
+      return []
+
+    live = CS.steering_levers_dat
+    if live is None or len(live) != 8:
+      self.blinker_test_remaining = 0
+      return []
+
+    self.blinker_test_remaining -= 1
+    return [(STEERING_LEVERS_ADDR, blinker_payload(live, self.blinker_test_side), STEERING_LEVERS_BUS)]
 
   def _update_lat_saturation(self, CC, CS, steering, apply_torque):
     """Ram HD lane-keep icon: openpilot's steer-saturated test, run on what the car code sees.
