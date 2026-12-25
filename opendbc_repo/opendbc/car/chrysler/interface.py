@@ -5,6 +5,7 @@ from opendbc.car import get_safety_config, scale_tire_stiffness_per_mass, struct
 from opendbc.car.chrysler.carcontroller import CarController
 from opendbc.car.chrysler.carstate import CarState
 from opendbc.car.chrysler.radar_interface import RadarInterface
+from opendbc.car.chrysler.ram_hd_blinker import capture_steering_levers
 from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, CarControllerParams, ChryslerFlags, ChryslerSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP, ChryslerSafetyFlagsSP
@@ -16,6 +17,14 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.low,)
+
+  def update(self, can_packets):
+    # Keep the raw 0x318 bytes. CANParser only exposes the two named signals.
+    if self.CP.carFingerprint in RAM_HD:
+      captured = capture_steering_levers(can_packets)
+      if captured is not None:
+        self.CS.steering_levers_dat, self.CS.steering_levers_nanos = captured
+    return super().update(can_packets)
 
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):

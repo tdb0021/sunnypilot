@@ -3,6 +3,7 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_auto_lane_change import RamHdAutoLaneChangeController, is_ram_hd
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -18,6 +19,7 @@ TURN_DESIRES = {
   TurnDirection.turnRight: log.Desire.turnRight,
 }
 
+
 class DesireHelper:
   def __init__(self):
     self.lane_change_state = LaneChangeState.off
@@ -30,62 +32,141 @@ class DesireHelper:
     self.lane_turn_direction = TurnDirection.none
     self.turn_frames = 0
     self.turn_repulse = 98
+    self.ram_hd_alc = RamHdAutoLaneChangeController()
+    self.ram_hd_auto_prompt = False
+    self.ram_hd_auto_active = False
 
   @staticmethod
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def _left_torque(self, carstate) -> bool:
+    return bool(carstate.steeringPressed and carstate.steeringTorque > 0)
+
+  def _right_torque(self, carstate) -> bool:
+    return bool(carstate.steeringPressed and carstate.steeringTorque < 0)
+
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
+             long_active=False, enabled=True, lead=None, a_target=0.0, car_fingerprint=None, modelv2=None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
+    ram_hd = is_ram_hd(car_fingerprint)
+
+    if ram_hd:
+      busy = self.lane_change_state != LaneChangeState.off or one_blinker
+      self.ram_hd_alc.update(carstate, lateral_active, long_active, enabled, lead, a_target, modelv2, busy)
+    else:
+      self.ram_hd_alc.reset_all()
+      self.ram_hd_auto_prompt = False
+      self.ram_hd_auto_active = False
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
+    auto_edge = self.ram_hd_alc.left_edge_detected if ram_hd else False
+    auto_prompting = ram_hd and self.ram_hd_alc.prompting
+    auto_confirmed = ram_hd and (self.ram_hd_auto_active or self.ram_hd_alc.confirmed)
+
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
+      if self.ram_hd_auto_prompt:
+        self.ram_hd_alc.decline()
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
+      self.ram_hd_auto_prompt = False
+      self.ram_hd_auto_active = False
     else:
       if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
+        self.ram_hd_auto_prompt = False
+        self.ram_hd_auto_active = False
+
+      elif self.lane_change_state == LaneChangeState.off and auto_prompting and not below_lane_change_speed:
+        # Auto prompt: enter preLaneChange without a stalk blinker. carState.leftBlinker
+        # stays False during synthetic 0x318 pulses, so this path must not wait on it.
+        self.lane_change_state = LaneChangeState.preLaneChange
+        self.lane_change_direction = LaneChangeDirection.left
+        self.lane_change_timer = 0.0
+        self.ram_hd_auto_prompt = True
+        self.ram_hd_auto_active = False
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
-        # Update lane change direction
-        self.lane_change_direction = self.get_lane_change_direction(carstate)
+        if self.ram_hd_auto_prompt:
+          self.lane_change_direction = LaneChangeDirection.left
+          torque_applied = self._left_torque(carstate)
+          blindspot_detected = carstate.leftBlindspot
+          edge_detected = auto_edge or left_edge_detected
+          self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
-        torque_applied = carstate.steeringPressed and \
-                         ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
-                          (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
+          cancel = (not auto_prompting or carstate.brakePressed or carstate.rightBlinker or
+                    carstate.leftBlinker or self._right_torque(carstate) or below_lane_change_speed)
+          if cancel:
+            self.ram_hd_alc.decline()
+            self.lane_change_state = LaneChangeState.off
+            self.lane_change_direction = LaneChangeDirection.none
+            self.lane_change_timer = 0.0
+            self.ram_hd_auto_prompt = False
+          elif torque_applied and not blindspot_detected and not edge_detected:
+            # Auto-prompted changes keep confirmation required and do not let a
+            # nudge override a road edge.
+            self.lane_change_state = LaneChangeState.laneChangeStarting
+            self.lane_change_timer = 0.0
+            self.ram_hd_alc.confirm()
+            self.ram_hd_auto_prompt = False
+            self.ram_hd_auto_active = True
+        else:
+          # Update lane change direction
+          self.lane_change_direction = self.get_lane_change_direction(carstate)
 
-        blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
-                              (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+          torque_applied = carstate.steeringPressed and \
+                           ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
+                            (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
-        edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
-                         (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
+          blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
+                                (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
-        self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
+          edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
+                           (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
 
-        if not one_blinker or below_lane_change_speed:
-          self.lane_change_state = LaneChangeState.off
-          self.lane_change_direction = LaneChangeDirection.none
-          self.lane_change_timer = 0.0
-        elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
-          self.lane_change_state = LaneChangeState.laneChangeStarting
-          self.lane_change_timer = 0.0
+          self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
+
+          if not one_blinker or below_lane_change_speed:
+            self.lane_change_state = LaneChangeState.off
+            self.lane_change_direction = LaneChangeDirection.none
+            self.lane_change_timer = 0.0
+          elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
+            self.lane_change_state = LaneChangeState.laneChangeStarting
+            self.lane_change_timer = 0.0
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
 
-        if lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
+        if self.ram_hd_auto_active:
+          cancel = (carstate.brakePressed or carstate.rightBlinker or self._right_torque(carstate) or
+                    not lateral_active)
+          if cancel:
+            self.lane_change_state = LaneChangeState.off
+            self.lane_change_direction = LaneChangeDirection.none
+            self.lane_change_timer = 0.0
+            self.ram_hd_auto_active = False
+            self.ram_hd_alc.confirmed = False
+          elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
+            # Finish without requiring carState.leftBlinker. Synthetic blinks do not
+            # set the stalk flag on this truck.
+            self.lane_change_timer = 0.0
+            self.lane_change_state = LaneChangeState.off
+            self.lane_change_direction = LaneChangeDirection.none
+            self.ram_hd_auto_active = False
+            self.ram_hd_alc.confirmed = False
+        elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
           if one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange

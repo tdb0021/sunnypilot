@@ -47,8 +47,11 @@ class RoadEdgeLaneChangeController:
     self.left_clear_timer = 0.0
     self.right_clear_timer = 0.0
 
-  def update(self, road_edge_stds, lane_line_probs, v_ego: float, road_edges=None) -> None:
+  def update(self, road_edge_stds, lane_line_probs, v_ego: float, road_edges=None, force: bool = False) -> None:
     self.update_params()
+    # Auto-prompted Ram HD lane changes enforce road-edge blocking even when the UI toggle is off.
+    if force:
+      self.enabled = True
 
     if not self.enabled or v_ego < MIN_SPEED:
       self.reset()

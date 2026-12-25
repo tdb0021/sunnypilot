@@ -380,7 +380,13 @@ class SelfdriveD:
         self.events_sp.add(custom.OnroadEventSP.EventName.laneChangeRoadEdge)
 
       else:
-        if direction == LaneChangeDirection.left:
+        # Ram HD auto pass prompt: stalk is still off, so use the dedicated ding + text.
+        ram_hd_auto = (self.CP.carFingerprint == "RAM_HD_5TH_GEN" and
+                       direction == LaneChangeDirection.left and
+                       not CS.leftBlinker and not CS.rightBlinker)
+        if ram_hd_auto:
+          self.events_sp.add(custom.OnroadEventSP.EventName.ramHdPassLeft)
+        elif direction == LaneChangeDirection.left:
           self.events.add(EventName.preLaneChangeLeft)
         else:
           self.events.add(EventName.preLaneChangeRight)

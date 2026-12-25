@@ -5,6 +5,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
+from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
@@ -50,6 +51,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # Ram HD lane-keep icon: saturation timer (s) and the side of the last saturated request (+1 left, -1 right).
     self.lat_sat_time = 0.0
     self.lat_sat_dir = 0
+    # Auto-confirmed lane change: two single-frame 0x318 left pulses.
+    self.ram_hd_auto_blinker = RamHdAutoBlinker()
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
@@ -175,6 +178,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
 
+    can_sends.extend(self._ram_hd_auto_blinker(CC, CS, now_nanos))
+
     self.frame += 1
 
     new_actuators = CC.actuators.as_builder()
@@ -183,6 +188,20 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     new_actuators.accel = self.accel
 
     return new_actuators, can_sends
+
+  def _ram_hd_auto_blinker(self, CC, CS, now_nanos):
+    """Append at most one 0x318 frame. Does not touch LKAS/DAS output."""
+    if self.CP.carFingerprint not in RAM_HD:
+      self.ram_hd_auto_blinker.reset()
+      return []
+
+    # controlsd sets CC.leftBlinker only once the lane change has started on Ram HD.
+    # Manual stalk lane changes already have live stalk bits set, so TX is skipped.
+    request = bool(CC.latActive and CC.longActive and CC.leftBlinker and
+                   not CS.out.leftBlinker and not CS.out.rightBlinker and
+                   not CS.out.brakePressed)
+    return self.ram_hd_auto_blinker.update(
+      request, CS.steering_levers_dat, CS.steering_levers_nanos, now_nanos, CS.out.brakePressed)
 
   def _update_lat_saturation(self, CC, CS, steering, apply_torque):
     """Ram HD lane-keep icon: openpilot's steer-saturated test, run on what the car code sees.

@@ -209,6 +209,7 @@ enum class EventName_b8007ed8a646b5e6: uint16_t {
   E2E_CHIME,
   LANE_CHANGE_ROAD_EDGE,
   BIG_MODEL_READY,
+  RAM_HD_PASS_LEFT,
 };
 CAPNP_DECLARE_ENUM(EventName, b8007ed8a646b5e6);
 CAPNP_DECLARE_SCHEMA(80ae746ee2596b11);
@@ -728,7 +729,7 @@ struct CarControlSP {
 
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(a5cd762cd951a455, 0, 5)
+    CAPNP_DECLARE_STRUCT_HEADER(a5cd762cd951a455, 1, 5)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -3802,6 +3803,8 @@ public:
   inline bool hasIntelligentCruiseButtonManagement() const;
   inline  ::cereal::IntelligentCruiseButtonManagement::Reader getIntelligentCruiseButtonManagement() const;
 
+  inline bool getIrrelevantLead() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -3864,6 +3867,9 @@ public:
   inline  ::cereal::IntelligentCruiseButtonManagement::Builder initIntelligentCruiseButtonManagement();
   inline void adoptIntelligentCruiseButtonManagement(::capnp::Orphan< ::cereal::IntelligentCruiseButtonManagement>&& value);
   inline ::capnp::Orphan< ::cereal::IntelligentCruiseButtonManagement> disownIntelligentCruiseButtonManagement();
+
+  inline bool getIrrelevantLead();
+  inline void setIrrelevantLead(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -4687,6 +4693,10 @@ public:
 
   inline float getBlendfulLaneWidth() const;
 
+  inline bool getRamHdPassPromptActive() const;
+
+  inline float getRamHdPassPromptProgress() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4744,6 +4754,12 @@ public:
 
   inline float getBlendfulLaneWidth();
   inline void setBlendfulLaneWidth(float value);
+
+  inline bool getRamHdPassPromptActive();
+  inline void setRamHdPassPromptActive(bool value);
+
+  inline float getRamHdPassPromptProgress();
+  inline void setRamHdPassPromptProgress(float value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -8327,6 +8343,20 @@ inline ::capnp::Orphan< ::cereal::IntelligentCruiseButtonManagement> CarControlS
       ::capnp::bounded<4>() * ::capnp::POINTERS));
 }
 
+inline bool CarControlSP::Reader::getIrrelevantLead() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+
+inline bool CarControlSP::Builder::getIrrelevantLead() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
+}
+inline void CarControlSP::Builder::setIrrelevantLead(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
+}
+
 inline bool CarControlSP::Param::Reader::hasKey() const {
   return !_reader.getPointerField(
       ::capnp::bounded<0>() * ::capnp::POINTERS).isNull();
@@ -9295,6 +9325,34 @@ inline float ModelDataV2SP::Builder::getBlendfulLaneWidth() {
 inline void ModelDataV2SP::Builder::setBlendfulLaneWidth(float value) {
   _builder.setDataField<float>(
       ::capnp::bounded<6>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool ModelDataV2SP::Reader::getRamHdPassPromptActive() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS);
+}
+
+inline bool ModelDataV2SP::Builder::getRamHdPassPromptActive() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS);
+}
+inline void ModelDataV2SP::Builder::setRamHdPassPromptActive(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<19>() * ::capnp::ELEMENTS, value);
+}
+
+inline float ModelDataV2SP::Reader::getRamHdPassPromptProgress() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+
+inline float ModelDataV2SP::Builder::getRamHdPassPromptProgress() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS);
+}
+inline void ModelDataV2SP::Builder::setRamHdPassPromptProgress(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<7>() * ::capnp::ELEMENTS, value);
 }
 
 inline double GpsLocationSP::Reader::getLatitude() const {

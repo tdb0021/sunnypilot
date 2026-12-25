@@ -34,6 +34,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cruise_button_frames = []
     self.stock_acc_active = False
     self.stock_acc_available = False
+    # Latest raw bus-0 STEERING_LEVERS (0x318). The DBC only names TURN_SIGNALS and
+    # HIGH_BEAM_PRESSED, so bytes 1-7 have to be copied from the live frame.
+    self.steering_levers_dat = None
+    self.steering_levers_nanos = 0
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]

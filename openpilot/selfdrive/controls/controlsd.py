@@ -133,7 +133,12 @@ class Controls(ControlsExt):
     actuators.longControlState = self.LoC.long_control_state
 
     # Enable blinkers while lane changing
-    if model_v2.meta.laneChangeState != LaneChangeState.off:
+    if self.CP.carFingerprint == "RAM_HD_5TH_GEN":
+      # Ram HD auto blinker TX is keyed off lane-change start, not the confirmation prompt.
+      if model_v2.meta.laneChangeState == LaneChangeState.laneChangeStarting:
+        CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
+        CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
+    elif model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
 

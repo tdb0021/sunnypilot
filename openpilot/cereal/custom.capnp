@@ -360,6 +360,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    ramHdPassLeft @26;
   }
 }
 
@@ -476,6 +477,8 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   blendfulLeftProb @7 :Float32;
   blendfulRightProb @8 :Float32;
   blendfulLaneWidth @9 :Float32;
+  ramHdPassPromptActive @10 :Bool;       # Ram HD auto pass prompt waiting for a left nudge
+  ramHdPassPromptProgress @11 :Float32;  # 1.0 -> 0.0 over the 15 s confirmation window
 
   enum TurnDirection {
     none @0;
