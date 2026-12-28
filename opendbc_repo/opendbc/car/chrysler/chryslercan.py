@@ -98,13 +98,17 @@ def create_lkas_hud(packer, CP, lkas_active, hud_alert, hud_count, car_model, au
   return packer.make_can_msg("DAS_6", 0, values)
 
 
-def create_lkas_command(packer, CP, apply_torque, lkas_control_bit):
+def create_lkas_command(packer, CP, apply_torque, lkas_control_bit, wp_spoof_req=False):
   # LKAS_COMMAND Lane-keeping signal to turn the wheel
   enabled_val = 2 if CP.carFingerprint in RAM_CARS else 1
   values = {
     "STEERING_TORQUE": apply_torque,
     "LKAS_CONTROL_BIT": enabled_val if lkas_control_bit else 0,
   }
+  # Ram HD WP board: byte 4 bit 0. The board clears it before forwarding to the STOM.
+  # Other Chrysler DBCs do not define this signal.
+  if CP.carFingerprint in RAM_HD:
+    values["WP_SPOOF_REQ"] = 1 if wp_spoof_req else 0
   return packer.make_can_msg("LKAS_COMMAND", 0, values)
 
 

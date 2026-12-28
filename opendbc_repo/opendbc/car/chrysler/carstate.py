@@ -38,6 +38,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # HIGH_BEAM_PRESSED, so bytes 1-7 have to be copied from the live frame.
     self.steering_levers_dat = None
     self.steering_levers_nanos = 0
+    # Latest raw bus-0 WP board status (0x4FF). Freshness is checked against now_nanos.
+    self.wp_board_dat = None
+    self.wp_board_nanos = 0
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
