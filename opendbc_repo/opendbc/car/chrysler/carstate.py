@@ -41,6 +41,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Latest raw bus-0 WP board status (0x4FF). Freshness is checked against now_nanos.
     self.wp_board_dat = None
     self.wp_board_nanos = 0
+    # Latest raw bus-0 TRANS_GEAR (0x144). Freshness is checked against now_nanos.
+    self.trans_gear_dat = None
+    self.trans_gear_nanos = 0
+    # Raw Transmission_Status Gear_State. None until the first parsed frame.
+    self.gear_state = None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -71,7 +76,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # car speed
     if self.CP.carFingerprint in RAM_CARS:
       ret.vEgoRaw = cp.vl["ESP_8"]["Vehicle_Speed"] * CV.KPH_TO_MS
-      ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(cp.vl["Transmission_Status"]["Gear_State"], None))
+      self.gear_state = int(cp.vl["Transmission_Status"]["Gear_State"])
+      ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(self.gear_state, None))
     else:
       ret.vEgoRaw = (cp.vl["SPEED_1"]["SPEED_LEFT"] + cp.vl["SPEED_1"]["SPEED_RIGHT"]) / 2.
       ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(cp.vl["GEAR"]["PRNDL"], None))

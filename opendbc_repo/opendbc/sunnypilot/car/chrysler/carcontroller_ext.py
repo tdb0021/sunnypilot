@@ -2,7 +2,8 @@ from opendbc.car import structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD
 from opendbc.car.chrysler.wp_board import (
-  board_allows_steer, board_compatible, fallback_lkas_control_bit, parse_wp_board,
+  board_allows_steer, board_compatible, engaged_forward_gear, fallback_lkas_control_bit,
+  in_forward_shifter, parse_wp_board,
 )
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP
 
@@ -31,17 +32,28 @@ class CarControllerExt:
     return lkas_control_bit
 
   def _ram_hd_wp_lkas_control_bit(self, CS, CC, prev: bool, now_nanos: int) -> bool:
-    """Ram HD with a 0x4FF board: wait for spoof ready, otherwise stock speed fallback."""
+    """Ram HD with a 0x4FF board: wait for spoof ready and an engaged forward gear."""
+    in_drive = in_forward_shifter(CS.out.gearShifter, getattr(CS, "gear_state", None))
+    if not in_drive:
+      return False
+
     dat = getattr(CS, "wp_board_dat", None)
     nanos = getattr(CS, "wp_board_nanos", 0)
     if board_compatible(dat, nanos, now_nanos):
       if not CC.latActive:
         return False
-      # Once steering is on, keep it on while lateral stays active and the board is still speaking.
+      # Once steering is on, keep it on through ordinary upshifts while still in drive.
       if prev:
         return True
+      if not engaged_forward_gear(getattr(CS, "trans_gear_dat", None),
+                                  getattr(CS, "trans_gear_nanos", 0), now_nanos):
+        return False
       _, state, forwarded_kph = parse_wp_board(dat)
       return board_allows_steer(state, forwarded_kph, CS.out.vEgo)
 
     # Compatible board missing, stale, or old firmware: do not newly enable at low speed.
-    return fallback_lkas_control_bit(CS.out.vEgo, prev)
+    fallback = fallback_lkas_control_bit(CS.out.vEgo, prev)
+    if fallback and not prev:
+      return engaged_forward_gear(getattr(CS, "trans_gear_dat", None),
+                                  getattr(CS, "trans_gear_nanos", 0), now_nanos)
+    return fallback

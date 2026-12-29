@@ -6,7 +6,7 @@ from opendbc.car.chrysler.carcontroller import CarController
 from opendbc.car.chrysler.carstate import CarState
 from opendbc.car.chrysler.radar_interface import RadarInterface
 from opendbc.car.chrysler.ram_hd_blinker import capture_steering_levers
-from opendbc.car.chrysler.wp_board import capture_wp_board
+from opendbc.car.chrysler.wp_board import capture_trans_gear, capture_wp_board
 from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, CarControllerParams, ChryslerFlags, ChryslerSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP, ChryslerSafetyFlagsSP
@@ -28,6 +28,9 @@ class CarInterface(CarInterfaceBase):
       captured_wp = capture_wp_board(can_packets)
       if captured_wp is not None:
         self.CS.wp_board_dat, self.CS.wp_board_nanos = captured_wp
+      captured_gear = capture_trans_gear(can_packets)
+      if captured_gear is not None:
+        self.CS.trans_gear_dat, self.CS.trans_gear_nanos = captured_gear
     return super().update(can_packets)
 
   @staticmethod

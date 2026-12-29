@@ -7,7 +7,7 @@ from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
-from opendbc.car.chrysler.wp_board import board_compatible, spoof_requested
+from opendbc.car.chrysler.wp_board import board_compatible, in_forward_shifter, spoof_requested
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
 from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
@@ -198,6 +198,9 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if not (self.CP_SP.flags & ChryslerFlagsSP.NO_MIN_STEERING_SPEED):
       return False
     if not spoof_requested(CC, CC_SP):
+      return False
+    # Drop the request out of drive so the board ramps down. Resume on drive/low/manual.
+    if not in_forward_shifter(CS.out.gearShifter, getattr(CS, "gear_state", None)):
       return False
     return board_compatible(getattr(CS, "wp_board_dat", None), getattr(CS, "wp_board_nanos", 0), now_nanos)
 
