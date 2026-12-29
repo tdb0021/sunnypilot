@@ -5,12 +5,13 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.cereal import messaging, custom
+from openpilot.cereal import log, messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
-from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
-from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import is_ram_hd_long, limit_no_lead_decel
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_gps_long import RamHdGpsLong
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
@@ -21,7 +22,17 @@ from openpilot.sunnypilot.models.helpers import get_active_bundle
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
 
+class NoCurveSpeed:
+  def reset(self):
+    pass
+
+  def update(self, model, roll) -> float:
+    return 0.0
+
+
 class LongitudinalPlannerSP:
+  dt: float
+
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
@@ -31,8 +42,16 @@ class LongitudinalPlannerSP:
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
-    self.accel_boost_sp = AccelBoostSP()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
+    self.no_lead_buffer = is_ram_hd_long(CP)
+    # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
+    mpc.fade_stop_distance = is_ram_hd_long(CP)
+    self.gps_long = None
+    if is_ram_hd_long(CP):
+      try:
+        self.gps_long = RamHdGpsLong()
+      except Exception:
+        self.gps_long = None
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -65,11 +84,54 @@ class LongitudinalPlannerSP:
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
+
+    # Ram HD GPS slowdowns: lower the cruise target only. Never raise it.
+    if self.gps_long is not None:
+      try:
+        dt = getattr(self, "dt", 0.05) or 0.05
+        gas = bool(getattr(CS, "gasPressed", False))
+        # Compare against the pre-GPS target. After the cap is applied, v_cap is
+        # no longer below output_v_target, so a binding slowdown would stay on cruise.
+        v_target_before_gps = self.output_v_target
+        cmd = self.gps_long.update_from_sm(sm, v_ego, gas, dt)
+        if cmd.active and cmd.v_cap < self.output_v_target:
+          self.output_v_target = float(cmd.v_cap)
+        # Leave cruise for a binding slowdown cap or any coast, including a coast
+        # combined with a non-binding approach cap.
+        if self.gps_long.leaves_cruise(v_target_before_gps) and self.source == LongitudinalPlanSource.cruise:
+          self.source = LongitudinalPlanSource.speedLimitAssist
+      except Exception:
+        pass
     return self.output_v_target, self.output_a_target
 
+  def _update_curve_speed(self) -> None:
+    # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
+    scc_curves = self.scc.vision.enabled and self.openpilot_longitudinal
+    if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
+      self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
+
+  def limit_no_lead_decel(self, sm: messaging.SubMaster, a_target: float, v_ego: float, v_cruise: float,
+                          should_stop: bool, fcw: bool) -> float:
+    """Ram HD: no friction braking for a small overspeed with no lead. Other platforms are unchanged."""
+    if not self.no_lead_buffer:
+      return a_target
+    has_lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
+    # the floor is only for plain cruise; the plan source (self.mpc.source) was set in the same update as a_target
+    plan_cruise = self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise
+    return limit_no_lead_decel(a_target, v_ego, v_cruise, has_lead, should_stop, sm['controlsState'].forceDecel, fcw, plan_cruise)
+
+  def apply_gps_long(self, a_target: float, v_cruise: float) -> float:
+    """Apply GPS slowdown/coast after the no-lead floor so that floor cannot cancel it."""
+    if self.gps_long is None:
+      return a_target
+    try:
+      a_out, _ = self.gps_long.apply(a_target, v_cruise)
+      return a_out
+    except Exception:
+      return a_target
+
   def update(self, sm: messaging.SubMaster) -> None:
-    if self.accel_boost_sp.update_params():
-      self.accel_boost = self.accel_boost_sp if self.accel_boost_sp.enabled and self.openpilot_longitudinal else AccelBoost()
+    self._update_curve_speed()
 
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
