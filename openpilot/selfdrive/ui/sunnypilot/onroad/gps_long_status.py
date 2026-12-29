@@ -47,7 +47,8 @@ class GpsLongStatusRenderer:
       v_ego = float(sm['carState'].vEgo)
       gas = bool(sm['carState'].gasPressed)
       cmd = self._ctl.update_from_sm(sm, v_ego, gas, dt, now)
-      self._label = cmd.label if cmd.active and cmd.label else ""
+      long_active = bool(sm['carControl'].longActive)
+      self._label = cmd.label if long_active and cmd.active and cmd.label else ""
     except Exception:
       self._label = ""
 

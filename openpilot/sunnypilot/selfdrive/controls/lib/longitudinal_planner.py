@@ -90,12 +90,15 @@ class LongitudinalPlannerSP:
       try:
         dt = getattr(self, "dt", 0.05) or 0.05
         gas = bool(getattr(CS, "gasPressed", False))
+        # Compare against the pre-GPS target. After the cap is applied, v_cap is
+        # no longer below output_v_target, so a binding slowdown would stay on cruise.
+        v_target_before_gps = self.output_v_target
         cmd = self.gps_long.update_from_sm(sm, v_ego, gas, dt)
         if cmd.active and cmd.v_cap < self.output_v_target:
           self.output_v_target = float(cmd.v_cap)
         # Leave cruise for a binding slowdown cap or any coast, including a coast
         # combined with a non-binding approach cap.
-        if self.gps_long.leaves_cruise(self.output_v_target) and self.source == LongitudinalPlanSource.cruise:
+        if self.gps_long.leaves_cruise(v_target_before_gps) and self.source == LongitudinalPlanSource.cruise:
           self.source = LongitudinalPlanSource.speedLimitAssist
       except Exception:
         pass

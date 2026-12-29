@@ -37,6 +37,8 @@ GPS_JERK = 0.8  # m/s^3, ramp GPS-imposed decel in and out
 APPROACH_CAP_V_MAX = 45.0  # m/s, apply the approach profile once it can bind a set speed
 CAP_BIND_MARGIN = 0.5  # m/s, show SLOW when the cap is near current or set speed
 KPH_TO_MS = 1.0 / 3.6
+V_CRUISE_MAX_KPH = 145.0
+V_CRUISE_UNSET_KPH = 255.0
 
 # gpsLocationExternal is the 10 Hz u-blox service on comma 3X (UbloxAvailable).
 # gpsLocation is the 1 Hz qcom/qectel fallback. Prefer a live external fix.
@@ -199,6 +201,16 @@ def decel_distance_m(v_ego: float, v_target: float, decel: float = SLOWDOWN_DECE
   return (v_ego * v_ego - v_target * v_target) / (2.0 * decel)
 
 
+def valid_set_speed_ms(v_cruise_kph) -> float | None:
+  """Return set speed in m/s, or None when cruise is unset or out of range."""
+  if not _finite(v_cruise_kph):
+    return None
+  kph = float(v_cruise_kph)
+  if kph <= 0.0 or kph >= V_CRUISE_UNSET_KPH or kph > V_CRUISE_MAX_KPH:
+    return None
+  return kph * KPH_TO_MS
+
+
 def _sm_get(sm, key, default=None):
   try:
     return sm[key]
@@ -271,6 +283,7 @@ class RamHdGpsLong:
   _last_label: str = ""
   _dt: float = 0.05
   _a_gps: float | None = None  # jerk-limited GPS accel ceiling; None = not constraining
+  _a_gps_req: float = math.inf  # last GPS accel request, used to tell easing from planner braking
   active_ids: tuple[str, ...] = ()
   coasting_ids: tuple[str, ...] = ()
   feature_along: dict = field(default_factory=dict)
@@ -289,6 +302,8 @@ class RamHdGpsLong:
     self._last_mode = "none"
     self._last_label = ""
     self._a_gps = None
+    self._a_gps_req = math.inf
+    self._v_cruise = math.inf
     self.active_ids = ()
     self.coasting_ids = ()
     self.feature_along = {}
@@ -311,12 +326,15 @@ class RamHdGpsLong:
       fix = read_gps_fix(sm, now)
       v_cruise = math.inf
       cs = _sm_get(sm, "carState")
-      if cs is not None and _finite(getattr(cs, "vCruise", None)):
-        v_cruise = float(cs.vCruise) * KPH_TO_MS
+      if cs is not None:
+        parsed = valid_set_speed_ms(getattr(cs, "vCruise", None))
+        if parsed is not None:
+          v_cruise = parsed
       return self.update(fix, v_ego, gas_pressed, dt, now, v_cruise=v_cruise)
     except Exception:
       self.command = GpsLongCommand()
       self._a_gps = None
+      self._a_gps_req = math.inf
       self.active_ids = ()
       self.coasting_ids = ()
       self.feature_along = {}
@@ -325,12 +343,18 @@ class RamHdGpsLong:
   def update(self, fix: GpsFix | None, v_ego: float, gas_pressed: bool, dt: float,
              now: float | None = None, v_cruise: float | None = None) -> GpsLongCommand:
     try:
-      if v_cruise is not None and _finite(v_cruise):
+      if v_cruise is None:
+        pass
+      elif _finite(v_cruise) and 0.0 < float(v_cruise) <= V_CRUISE_MAX_KPH * KPH_TO_MS:
         self._v_cruise = float(v_cruise)
+      else:
+        # Unset sentinel or out-of-range set speed must not bind the SLOW label.
+        self._v_cruise = math.inf
       return self._update(fix, v_ego, gas_pressed, dt, now)
     except Exception:
       self.command = GpsLongCommand()
       self._a_gps = None
+      self._a_gps_req = math.inf
       self.active_ids = ()
       self.coasting_ids = ()
       self.feature_along = {}
@@ -642,13 +666,16 @@ class RamHdGpsLong:
     if self._a_gps is None:
       # Seed from the planner request so GPS can ramp in, but never below GPS's own request.
       self._a_gps = max(a_target, desired)
-    # The GPS ceiling must never be lower than what GPS itself requested.
-    self._a_gps = max(self._a_gps, desired)
+    elif self._a_gps < desired and self._a_gps < self._a_gps_req - 1e-6:
+      # Ceiling is below the new GPS request and was not a previous GPS request:
+      # do not keep planner braking. Jump up to the GPS request, then ramp if needed.
+      self._a_gps = desired
     if desired < self._a_gps:
       self._a_gps = max(desired, self._a_gps - step)
-    else:
+    elif desired > self._a_gps:
+      # GPS eased its own request: ramp the ceiling up instead of jumping.
       self._a_gps = min(desired, self._a_gps + step)
-    self._a_gps = max(self._a_gps, desired)
+    self._a_gps_req = desired
     return self._a_gps
 
   def apply(self, a_target: float, v_cruise: float) -> tuple[float, float]:

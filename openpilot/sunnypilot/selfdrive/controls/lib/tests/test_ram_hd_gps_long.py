@@ -16,7 +16,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_gps_long import (
   COAST_ACCEL, COAST_END_M, COAST_MIN_SPEED_MS, GPS_JERK, GPS_STALE_S, MPH_TO_MS, SLOWDOWN_DECEL,
   GpsFix, RamHdGpsLong, decel_distance_m, load_spots, match_path, read_gps_fix,
-  replay_drive, summarize_replay,
+  replay_drive, summarize_replay, valid_set_speed_ms,
 )
 
 SPOTS = load_spots()
@@ -346,6 +346,82 @@ class TestSlowdownAndCoast(unittest.TestCase):
     self.assertEqual(cmd.label, "COAST")
     self.assertTrue(self.ctl.coasting_ids)
     self.assertTrue(self.ctl.leaves_cruise(v_cruise))
+
+  def test_unset_set_speed_does_not_show_slow_early(self):
+    self.assertIsNone(valid_set_speed_ms(255))
+    self.assertIsNone(valid_set_speed_ms(570))
+    self.assertIsNone(valid_set_speed_ms(0))
+    self.assertAlmostEqual(valid_set_speed_ms(100), 100 / 3.6)
+    v = 55.0 * MPH_TO_MS
+    far = _fix_at(_point_along(S1, -850), S1["approach_bearing_deg"], speed_ms=v)
+    # 255 kph unset sentinel must not count as a set speed below the approach cap.
+    cmd = self.ctl.update(far, v, False, 0.05, now=1.0, v_cruise=255 / 3.6)
+    if cmd.active:
+      self.assertEqual(cmd.label, "")
+    cmd = self.ctl.update(far, v, False, 0.05, now=1.1, v_cruise=570 / 3.6)
+    if cmd.active:
+      self.assertEqual(cmd.label, "")
+
+  def test_gps_request_easing_ramps_instead_of_jumping(self):
+    v = 50.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    for _ in range(40):
+      self.ctl.apply(0.7, 25.0)
+    self.assertAlmostEqual(self.ctl._a_gps, COAST_ACCEL, places=5)
+    # GPS eases its own request while still active.
+    self.ctl.command.a_limit = -0.10
+    self.ctl.command.a_request = -0.10
+    a, _ = self.ctl.apply(0.7, 25.0)
+    # One jerk step up from the previous GPS request, not a jump to the eased request.
+    self.assertAlmostEqual(a, COAST_ACCEL + GPS_JERK * 0.05, places=5)
+    self.assertLess(a, -0.10)
+
+  def test_update_targets_leaves_cruise_on_binding_slowdown(self):
+    # Exercise LongitudinalPlannerSP.update_targets, not only leaves_cruise().
+    try:
+      from openpilot.cereal import custom
+      from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+    except Exception as exc:
+      self.skipTest(f"planner imports unavailable: {exc}")
+    LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+    planner = LongitudinalPlannerSP.__new__(LongitudinalPlannerSP)
+    planner.dt = 0.05
+    planner.gps_long = RamHdGpsLong()
+    planner.source = LongitudinalPlanSource.cruise
+    planner.output_v_target = 0.0
+    planner.output_a_target = 0.0
+    planner.resolver = SimpleNamespace(
+      update=lambda *a, **k: None,
+      speed_limit_valid=False, speed_limit_last_valid=False,
+      speed_limit=0.0, speed_limit_final_last=0.0, distance=0.0,
+    )
+    planner.scc = SimpleNamespace(
+      update=lambda *a, **k: None,
+      vision=SimpleNamespace(output_v_target=1e3, output_a_target=0.0),
+      map=SimpleNamespace(output_v_target=1e3, output_a_target=0.0),
+    )
+    planner.sla = SimpleNamespace(
+      update=lambda *a, **k: None,
+      output_v_target=1e3, output_a_target=0.0,
+    )
+    planner.events_sp = SimpleNamespace()
+
+    v = 55.0 * MPH_TO_MS
+    v_cruise = 60.0 * MPH_TO_MS
+    pt = _point_along(S1, -150)
+    gps = SimpleNamespace(latitude=pt[0], longitude=pt[1], bearingDeg=S1["approach_bearing_deg"],
+                          speed=v, hasFix=True, horizontalAccuracy=3.0, bearingAccuracyDeg=4.0)
+    cs = SimpleNamespace(vCruise=60.0 * 1.609344, vCruiseCluster=60.0 * 1.609344, gasPressed=False)
+    sm = {
+      "carState": cs,
+      "carControl": SimpleNamespace(enabled=True, cruiseControl=SimpleNamespace(override=False)),
+      "gpsLocationExternal": gps,
+    }
+    v_out, _ = planner.update_targets(sm, v, 0.0, v_cruise)
+    self.assertLess(v_out, v_cruise)
+    self.assertEqual(planner.source, LongitudinalPlanSource.speedLimitAssist)
+    self.assertTrue(planner.gps_long.leaves_cruise(v_cruise))
 
   def test_failure_fails_safe(self):
     self.ctl.spots = {"slowdowns": [{"id": 1}], "lights": []}  # malformed
