@@ -14,7 +14,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
   NO_LEAD_COAST_ACCEL, is_ram_hd_long, limit_no_lead_decel,
 )
 from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_gps_long import (
-  COAST_ACCEL, COAST_END_M, GPS_STALE_S, MPH_TO_MS, SLOWDOWN_DECEL,
+  COAST_ACCEL, COAST_END_M, COAST_MIN_SPEED_MS, GPS_JERK, GPS_STALE_S, MPH_TO_MS, SLOWDOWN_DECEL,
   GpsFix, RamHdGpsLong, decel_distance_m, load_spots, match_path, read_gps_fix,
   replay_drive, summarize_replay,
 )
@@ -115,10 +115,12 @@ class TestSlowdownAndCoast(unittest.TestCase):
     target = S1["target_mph"] * MPH_TO_MS
     need = decel_distance_m(v, target, SLOWDOWN_DECEL)
     self.assertGreater(need, 200.0)
-    # Far out: matched path, not yet slowing.
+    # Far out the profile cap may already be on, but it must not demand decel yet.
     far = _fix_at(_point_along(S1, -850), S1["approach_bearing_deg"], speed_ms=v)
     cmd = self.ctl.update(far, v, False, 0.05, now=1.0)
-    self.assertFalse(cmd.active)
+    if cmd.active:
+      self.assertIsNone(cmd.a_request)
+      self.assertGreater(cmd.v_cap, v)
     # Inside the 1 m/s^2 window: slowdown active, cap at or below current speed.
     near_along = -(need - 10.0)
     near = _fix_at(_point_along(S1, near_along), S1["approach_bearing_deg"], speed_ms=v)
@@ -168,9 +170,11 @@ class TestSlowdownAndCoast(unittest.TestCase):
     self.assertTrue(cmd.active)
     self.assertEqual(cmd.mode, "coast")
     self.assertEqual(cmd.feature_id, "L3")
-    a, _ = self.ctl.apply(0.7, 25.0)
+    a = 0.7
+    for _ in range(40):
+      a, _ = self.ctl.apply(0.7, 25.0)
     self.assertLessEqual(a, COAST_ACCEL + 1e-9)
-    # Planner wanting more decel still wins.
+    # Planner wanting more decel still wins, even while the GPS ramp is active.
     a_hard, _ = self.ctl.apply(-1.8, 25.0)
     self.assertAlmostEqual(a_hard, -1.8)
 
@@ -218,6 +222,72 @@ class TestSlowdownAndCoast(unittest.TestCase):
     self.assertEqual(cmd.mode, "coast")
     self.assertEqual(cmd.feature_id, "L13")
 
+  def test_coast_does_not_block_launch_from_stop(self):
+    # Stopped in a queue inside the coast window: no coast cap, planner may accelerate.
+    pt = _point_along(L3, -200)
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=0.0), 0.0, False, 0.05, now=1.0)
+    self.assertNotEqual(cmd.mode, "coast")
+    self.assertFalse(cmd.active)
+    a, _ = self.ctl.apply(0.8, 25.0)
+    self.assertAlmostEqual(a, 0.8)
+
+  def test_coast_ends_when_speed_drops_below_threshold(self):
+    v = 40.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    self.assertEqual(cmd.mode, "coast")
+    slow = 12.0 * MPH_TO_MS
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=slow), slow, False, 0.05, now=1.1)
+    self.assertNotEqual(cmd.mode, "coast")
+    self.assertFalse(cmd.active)
+    # Stays ended for this pass even if speed comes back up.
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.2)
+    self.assertNotEqual(cmd.mode, "coast")
+    a, _ = self.ctl.apply(0.6, 25.0)
+    self.assertGreater(a, COAST_ACCEL)
+
+  def test_gps_accel_ramps_in_and_out(self):
+    v = 50.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    a1, _ = self.ctl.apply(0.7, 25.0)
+    # First sample must not jump straight to the coast request.
+    self.assertGreater(a1, COAST_ACCEL + 0.2)
+    self.assertLessEqual(a1, 0.7)
+    self.assertAlmostEqual(0.7 - a1, GPS_JERK * 0.05, places=5)
+    a = a1
+    for i in range(40):
+      a, _ = self.ctl.apply(0.7, 25.0)
+    self.assertLessEqual(a, COAST_ACCEL + 1e-9)
+    # Leaving the window ramps the GPS constraint out instead of releasing in one step.
+    after = _point_along(L3, -COAST_END_M + 15)
+    self.ctl.update(_fix_at(after, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=2.0)
+    a_out, _ = self.ctl.apply(0.7, 25.0)
+    self.assertLess(a_out, 0.7)
+    self.assertGreater(a_out, COAST_ACCEL - 1e-6)
+    # A stronger planner decel is never softened by the ramp.
+    a_hard, _ = self.ctl.apply(-1.8, 25.0)
+    self.assertAlmostEqual(a_hard, -1.8)
+
+  def test_approach_cap_holds_when_already_below_target(self):
+    target = S1["target_mph"] * MPH_TO_MS
+    v_slow = 15.0 * MPH_TO_MS
+    self.assertLess(v_slow, target)
+    # First pass a faster approach so the slowdown window is open, then drop below target.
+    v_fast = 50.0 * MPH_TO_MS
+    self.ctl.update(_fix_at(_point_along(S1, -250), S1["approach_bearing_deg"], speed_ms=v_fast),
+                    v_fast, False, 0.05, now=1.0)
+    cmd = self.ctl.update(_fix_at(_point_along(S1, -150), S1["approach_bearing_deg"], speed_ms=v_slow),
+                          v_slow, False, 0.05, now=2.0)
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "slowdown")
+    dist = 150.0
+    v_profile = math.sqrt(target * target + 2.0 * SLOWDOWN_DECEL * dist)
+    self.assertLessEqual(cmd.v_cap, v_profile + 0.5)
+    _, v_capped = self.ctl.apply(0.8, 25.0)
+    self.assertLessEqual(v_capped, cmd.v_cap + 1e-6)
+    self.assertLess(v_capped, 25.0)
+
   def test_failure_fails_safe(self):
     self.ctl.spots = {"slowdowns": [{"id": 1}], "lights": []}  # malformed
     cmd = self.ctl.update(_fix_at(_point_along(S1, -100), 89.0), 20.0, False, 0.05, now=1.0)
@@ -238,7 +308,9 @@ class TestNoLeadUnchangedElsewhere(unittest.TestCase):
     ctl.update(_fix_at(_point_along(S1, -120), S1["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
     floored = limit_no_lead_decel(-1.0, v, v, has_lead=False, plan_cruise=True)
     self.assertEqual(floored, NO_LEAD_COAST_ACCEL)
-    applied, _ = ctl.apply(floored, v)
+    applied = floored
+    for _ in range(40):
+      applied, _ = ctl.apply(floored, v)
     self.assertLess(applied, floored)
     self.assertGreaterEqual(applied, -SLOWDOWN_DECEL - 1e-6)
 
