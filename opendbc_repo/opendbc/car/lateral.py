@@ -112,10 +112,14 @@ def apply_dist_to_meas_limits(val, val_last, val_meas,
   return float(val)
 
 
-def apply_meas_steer_torque_limits(apply_torque, apply_torque_last, motor_torque, LIMITS):
+def apply_meas_steer_torque_limits(apply_torque, apply_torque_last, motor_torque, LIMITS, steer_max: int | None = None):
+  # steer_max lets a caller raise the clip without changing LIMITS.STEER_MAX, so a
+  # test ceiling can sit above the normal mapped command.
+  if steer_max is None:
+    steer_max = LIMITS.STEER_MAX
   return int(round(apply_dist_to_meas_limits(apply_torque, apply_torque_last, motor_torque,
                                              LIMITS.STEER_DELTA_UP, LIMITS.STEER_DELTA_DOWN,
-                                             LIMITS.STEER_ERROR_MAX, LIMITS.STEER_MAX)))
+                                             LIMITS.STEER_ERROR_MAX, steer_max)))
 
 
 def apply_std_steer_angle_limits(apply_angle: float, apply_angle_last: float, v_ego: float, steering_angle: float,

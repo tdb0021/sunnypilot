@@ -7,6 +7,7 @@ from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
+from opendbc.car.chrysler.ram_hd_torque_test import BASE_LIMIT, RamHdTorqueTest, map_normal_torque
 from opendbc.car.chrysler.wp_board import board_compatible, in_forward_shifter, spoof_requested
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
@@ -57,6 +58,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
+    # Parking-lot torque test. Limit resets to 361 every time card starts with the car.
+    self.ram_hd_torque_test = RamHdTorqueTest() if CP.carFingerprint in RAM_HD else None
     self.accel = 0.0
     # Last DAS_3 torque we sent while openpilot long is driving it. None when there is nothing to ramp from.
     self.torque_last = None
@@ -95,6 +98,9 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, CC, CC_SP, CS)
     can_sends = []
+
+    if self.ram_hd_torque_test is not None:
+      self.ram_hd_torque_test.poll_ui()
 
     lkas_active = CC.latActive and self.lkas_control_bit_prev
 
@@ -158,9 +164,19 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.last_lkas_falling_edge = self.frame
       self.lkas_control_bit_prev = lkas_control_bit
 
-      # steer torque
-      new_torque = int(round(CC.actuators.torque * self.params.STEER_MAX))
-      apply_torque = apply_meas_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorqueEps, self.params)
+      # steer torque. Ram HD maps against the stock 361 so raising the test
+      # ceiling does not rescale normal lane-keep. The clip uses the live ceiling.
+      steer_max = self.params.STEER_MAX
+      if self.ram_hd_torque_test is not None:
+        mapped = map_normal_torque(CC.actuators.torque, BASE_LIMIT)
+        faulted = bool(CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)
+        new_torque = self.ram_hd_torque_test.steer_target(
+          mapped, bool(CC.latActive), CS.out.vEgo, faulted, self.apply_torque_last)
+        steer_max = self.ram_hd_torque_test.limit
+      else:
+        new_torque = int(round(CC.actuators.torque * self.params.STEER_MAX))
+      apply_torque = apply_meas_steer_torque_limits(
+        new_torque, self.apply_torque_last, CS.out.steeringTorqueEps, self.params, steer_max=steer_max)
       if not lkas_active or not lkas_control_bit:
         apply_torque = 0
       self.apply_torque_last = apply_torque
@@ -182,10 +198,14 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
 
     can_sends.extend(self._ram_hd_auto_blinker(CC, CS, now_nanos))
 
+    if self.ram_hd_torque_test is not None:
+      self.ram_hd_torque_test.write_status(self.apply_torque_last, bool(CC.latActive), CS.out.vEgo)
+
     self.frame += 1
 
     new_actuators = CC.actuators.as_builder()
-    new_actuators.torque = self.apply_torque_last / self.params.STEER_MAX
+    torque_scale = BASE_LIMIT if self.ram_hd_torque_test is not None else self.params.STEER_MAX
+    new_actuators.torque = self.apply_torque_last / torque_scale
     new_actuators.torqueOutputCan = self.apply_torque_last
     new_actuators.accel = self.accel
 
@@ -228,7 +248,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     """
     torque = CC.actuators.torque
     sat = (steering and abs(torque) >= 1.0 - 1e-3 and CS.out.vEgo > LAT_SAT_MIN_SPEED and not CS.out.steeringPressed
-           and abs(torque - apply_torque / self.params.STEER_MAX) <= 1e-2)
+           and abs(torque - apply_torque / BASE_LIMIT) <= 1e-2)
     if sat:
       self.lat_sat_dir = 1 if torque > 0 else -1
     dt = self.params.STEER_STEP * DT_CTRL

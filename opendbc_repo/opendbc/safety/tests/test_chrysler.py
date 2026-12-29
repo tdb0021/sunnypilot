@@ -277,7 +277,7 @@ class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, ChryslerRamHDCanIhs
   RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275)}
   FWD_BLACKLISTED_ADDRS = {2: [0x275, 0x276]}
 
-  MAX_TORQUE_LOOKUP = [0], [361]
+  MAX_TORQUE_LOOKUP = [0], [450]
   MAX_RATE_UP = 14
   MAX_RATE_DOWN = 14
   MAX_RT_DELTA = 182
@@ -293,6 +293,20 @@ class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, ChryslerRamHDCanIhs
   def _lkas_button_msg(self, enabled):
     values = {"LKAS_Button": enabled}
     return self.packer.make_can_msg_safety("Center_Stack_2", 0, values)
+
+  def test_ram_hd_torque_ceiling_is_450(self):
+    self.safety.set_controls_allowed(True)
+    self._set_prev_torque(450)
+    self.assertTrue(self._tx(self._torque_cmd_msg(450)))
+    self._set_prev_torque(450)
+    self.assertFalse(self._tx(self._torque_cmd_msg(451)))
+    self._set_prev_torque(-450)
+    self.assertTrue(self._tx(self._torque_cmd_msg(-450)))
+    self._set_prev_torque(-450)
+    self.assertFalse(self._tx(self._torque_cmd_msg(-451)))
+    # The previous 361 ceiling is no longer the safety max.
+    self._set_prev_torque(362)
+    self.assertTrue(self._tx(self._torque_cmd_msg(362)))
 
 
 class TestChryslerRamHDAltButtonSafety(TestChryslerRamHDSafety):

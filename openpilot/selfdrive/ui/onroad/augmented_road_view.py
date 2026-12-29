@@ -103,13 +103,25 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # Draw colored border based on driving state
     self._draw_border(rect)
 
-  def _handle_mouse_press(self, _):
+  def _torque_test_overlay(self):
+    return getattr(self._hud_renderer, "ram_hd_torque_test", None)
+
+  def _handle_mouse_press(self, pos):
+    overlay = self._torque_test_overlay()
+    if overlay is not None and overlay.handle_press(pos.x, pos.y):
+      return
     if self._click_callback is not None:
       self._click_callback()
 
   def _handle_mouse_release(self, _):
-    # We only call click callback on press
-    pass
+    overlay = self._torque_test_overlay()
+    if overlay is not None:
+      overlay.handle_release()
+
+  def _handle_mouse_event(self, mouse_event):
+    overlay = self._torque_test_overlay()
+    if overlay is not None:
+      overlay.handle_move(mouse_event.pos.x, mouse_event.pos.y, mouse_event.left_down)
 
   def _draw_border(self, rect: rl.Rectangle):
     rl.draw_rectangle_lines_ex(rect, UI_BORDER_SIZE, rl.BLACK)

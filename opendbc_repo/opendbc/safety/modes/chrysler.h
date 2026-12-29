@@ -272,7 +272,7 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
   };
 
   const TorqueSteeringLimits CHRYSLER_RAM_HD_STEERING_LIMITS = {
-    .max_torque = 361,
+    .max_torque = 450,
     .max_rt_delta = 182,
     .max_rate_up = 14,
     .max_rate_down = 14,
