@@ -288,6 +288,65 @@ class TestSlowdownAndCoast(unittest.TestCase):
     self.assertLessEqual(v_capped, cmd.v_cap + 1e-6)
     self.assertLess(v_capped, 25.0)
 
+  def test_jerk_limiter_does_not_inherit_planner_braking(self):
+    v = 50.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    # Coast starts while the planner is already hard-braking.
+    a, _ = self.ctl.apply(-2.0, 25.0)
+    self.assertAlmostEqual(a, -2.0)
+    self.assertIsNotNone(self.ctl._a_gps)
+    self.assertGreaterEqual(self.ctl._a_gps, COAST_ACCEL - 1e-9)
+    # Planner releases to +0.5: GPS may coast, but must not keep the planner's -2.0.
+    a, _ = self.ctl.apply(0.5, 25.0)
+    self.assertGreaterEqual(a, COAST_ACCEL - 1e-9)
+    self.assertGreaterEqual(self.ctl._a_gps, COAST_ACCEL - 1e-9)
+    for _ in range(40):  # 2 s
+      a, _ = self.ctl.apply(0.5, 25.0)
+    self.assertGreaterEqual(a, COAST_ACCEL - 1e-9)
+    self.assertLessEqual(a, COAST_ACCEL + 1e-6)
+
+  def test_jerk_ramp_out_does_not_carry_planner_braking(self):
+    v = 50.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    self.ctl.apply(-2.0, 25.0)
+    after = _point_along(L3, -COAST_END_M + 15)
+    self.ctl.update(_fix_at(after, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=2.0)
+    a, _ = self.ctl.apply(0.5, 25.0)
+    # After GPS ends, leftover planner braking must not keep the truck slowed by GPS.
+    self.assertGreater(a, -0.3)
+    self.assertLessEqual(a, 0.5)
+
+  def test_slow_label_only_when_cap_binds_and_hidden_on_release(self):
+    v = 55.0 * MPH_TO_MS
+    v_cruise = 60.0 * MPH_TO_MS
+    far = _fix_at(_point_along(S1, -850), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(far, v, False, 0.05, now=1.0, v_cruise=v_cruise)
+    # Cap is well above current and set speed: no SLOW label yet.
+    if cmd.active:
+      self.assertEqual(cmd.label, "")
+    near = _fix_at(_point_along(S1, -150), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(near, v, False, 0.05, now=2.0, v_cruise=v_cruise)
+    self.assertTrue(cmd.active)
+    self.assertTrue(cmd.label.startswith("SLOW"), cmd)
+    after = _fix_at(_point_along(S1, S1["hold_after_m"] + 50), S1["approach_bearing_deg"], speed_ms=S1["target_mph"] * MPH_TO_MS)
+    cmd = self.ctl.update(after, S1["target_mph"] * MPH_TO_MS, False, 0.05, now=3.0, v_cruise=v_cruise)
+    self.assertEqual(cmd.mode, "release")
+    self.assertEqual(cmd.label, "")
+
+  def test_coast_shows_when_approach_cap_is_not_binding(self):
+    # L10 sits on the S3 approach. At highway speed the S3 cap is not binding yet.
+    v = 60.0 * MPH_TO_MS
+    v_cruise = 65.0 * MPH_TO_MS
+    l10 = next(s for s in SPOTS["lights"] if s["id"] == 10)
+    pt = _point_along(l10, -200)
+    cmd = self.ctl.update(_fix_at(pt, l10["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0, v_cruise=v_cruise)
+    self.assertEqual(cmd.mode, "coast")
+    self.assertEqual(cmd.label, "COAST")
+    self.assertTrue(self.ctl.coasting_ids)
+    self.assertTrue(self.ctl.leaves_cruise(v_cruise))
+
   def test_failure_fails_safe(self):
     self.ctl.spots = {"slowdowns": [{"id": 1}], "lights": []}  # malformed
     cmd = self.ctl.update(_fix_at(_point_along(S1, -100), 89.0), 20.0, False, 0.05, now=1.0)

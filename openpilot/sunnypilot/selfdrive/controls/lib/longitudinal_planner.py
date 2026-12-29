@@ -93,10 +93,9 @@ class LongitudinalPlannerSP:
         cmd = self.gps_long.update_from_sm(sm, v_ego, gas, dt)
         if cmd.active and cmd.v_cap < self.output_v_target:
           self.output_v_target = float(cmd.v_cap)
-          # Non-cruise source so the Ram HD no-lead buffer does not wind gas against the slowdown.
-          if self.source == LongitudinalPlanSource.cruise:
-            self.source = LongitudinalPlanSource.speedLimitAssist
-        elif cmd.active and cmd.mode == "coast" and self.source == LongitudinalPlanSource.cruise:
+        # Leave cruise for a binding slowdown cap or any coast, including a coast
+        # combined with a non-binding approach cap.
+        if self.gps_long.leaves_cruise(self.output_v_target) and self.source == LongitudinalPlanSource.cruise:
           self.source = LongitudinalPlanSource.speedLimitAssist
       except Exception:
         pass

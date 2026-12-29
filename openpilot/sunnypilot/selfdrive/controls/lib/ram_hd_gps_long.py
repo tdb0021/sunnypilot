@@ -35,6 +35,8 @@ RELEASE_ACCEL = 0.8  # m/s^2 equivalent, used to ramp the speed cap back up
 HOLD_SPEED_TAU = 1.0  # s, gentle hold if still above the cap at the spot
 GPS_JERK = 0.8  # m/s^3, ramp GPS-imposed decel in and out
 APPROACH_CAP_V_MAX = 45.0  # m/s, apply the approach profile once it can bind a set speed
+CAP_BIND_MARGIN = 0.5  # m/s, show SLOW when the cap is near current or set speed
+KPH_TO_MS = 1.0 / 3.6
 
 # gpsLocationExternal is the 10 Hz u-blox service on comma 3X (UbloxAvailable).
 # gpsLocation is the 1 Hz qcom/qectel fallback. Prefer a live external fix.
@@ -272,6 +274,7 @@ class RamHdGpsLong:
   active_ids: tuple[str, ...] = ()
   coasting_ids: tuple[str, ...] = ()
   feature_along: dict = field(default_factory=dict)
+  _v_cruise: float = math.inf
 
   def __post_init__(self):
     for s in self.spots.get("slowdowns", []):
@@ -306,7 +309,11 @@ class RamHdGpsLong:
         return self.command
       now = time.monotonic() if now is None else now
       fix = read_gps_fix(sm, now)
-      return self.update(fix, v_ego, gas_pressed, dt, now)
+      v_cruise = math.inf
+      cs = _sm_get(sm, "carState")
+      if cs is not None and _finite(getattr(cs, "vCruise", None)):
+        v_cruise = float(cs.vCruise) * KPH_TO_MS
+      return self.update(fix, v_ego, gas_pressed, dt, now, v_cruise=v_cruise)
     except Exception:
       self.command = GpsLongCommand()
       self._a_gps = None
@@ -316,8 +323,10 @@ class RamHdGpsLong:
       return self.command
 
   def update(self, fix: GpsFix | None, v_ego: float, gas_pressed: bool, dt: float,
-             now: float | None = None) -> GpsLongCommand:
+             now: float | None = None, v_cruise: float | None = None) -> GpsLongCommand:
     try:
+      if v_cruise is not None and _finite(v_cruise):
+        self._v_cruise = float(v_cruise)
       return self._update(fix, v_ego, gas_pressed, dt, now)
     except Exception:
       self.command = GpsLongCommand()
@@ -355,7 +364,7 @@ class RamHdGpsLong:
     if coast_cmd.feature_id:
       self.feature_along[coast_cmd.feature_id] = coast_cmd.along_m
 
-    cmd = self._combine(slow_cmd, coast_cmd)
+    cmd = self._combine(slow_cmd, coast_cmd, v_ego)
     if cmd.active:
       self._releasing = False
       self._v_cap = cmd.v_cap
@@ -380,22 +389,50 @@ class RamHdGpsLong:
     self._last_label = ""
     return self.command
 
-  def _combine(self, slow: GpsLongCommand, coast: GpsLongCommand) -> GpsLongCommand:
+  def cap_is_binding(self, v_cap: float, v_ego: float) -> bool:
+    if not math.isfinite(v_cap):
+      return False
+    if v_cap <= v_ego + CAP_BIND_MARGIN:
+      return True
+    if math.isfinite(self._v_cruise) and v_cap <= self._v_cruise + CAP_BIND_MARGIN:
+      return True
+    return False
+
+  def _combine(self, slow: GpsLongCommand, coast: GpsLongCommand, v_ego: float) -> GpsLongCommand:
+    slow_binding = slow.active and self.cap_is_binding(slow.v_cap, v_ego)
+    if slow.active and not slow_binding:
+      slow = GpsLongCommand(
+        active=True, mode=slow.mode, v_cap=slow.v_cap, a_limit=slow.a_limit, a_request=slow.a_request,
+        label="", feature_id=slow.feature_id, along_m=slow.along_m,
+      )
     if slow.active and coast.active:
       # Slowdown is the tighter longitudinal request; coast never raises accel.
       a_limit = min(slow.a_limit, coast.a_limit)
       a_request = slow.a_request
       if coast.a_request is not None:
         a_request = coast.a_request if a_request is None else min(a_request, coast.a_request)
+      # A non-binding approach cap must not hide coast or change coast's no-lead handling.
+      if slow_binding:
+        return GpsLongCommand(
+          active=True, mode=slow.mode, v_cap=slow.v_cap, a_limit=a_limit, a_request=a_request,
+          label=slow.label, feature_id=slow.feature_id, along_m=slow.along_m,
+        )
       return GpsLongCommand(
-        active=True, mode=slow.mode, v_cap=slow.v_cap, a_limit=a_limit, a_request=a_request,
-        label=slow.label, feature_id=slow.feature_id, along_m=slow.along_m,
+        active=True, mode="coast", v_cap=slow.v_cap, a_limit=a_limit, a_request=a_request,
+        label=coast.label, feature_id=coast.feature_id, along_m=coast.along_m,
       )
     if slow.active:
       return slow
     if coast.active or coast.cancelled:
       return coast
     return GpsLongCommand()
+
+  def leaves_cruise(self, v_target: float) -> bool:
+    """True when GPS should take the plan off plain cruise, including a plain coast."""
+    if self.coasting_ids:
+      return True
+    cmd = self.command
+    return bool(cmd.active and math.isfinite(cmd.v_cap) and cmd.v_cap < v_target)
 
   def _update_slowdowns(self, fix: GpsFix, v_ego: float, now: float, dt: float) -> GpsLongCommand:
     best: GpsLongCommand | None = None
@@ -561,7 +598,7 @@ class RamHdGpsLong:
         return self.command
       cmd = GpsLongCommand(
         active=True, mode="release", v_cap=self._v_cap, a_limit=math.inf, a_request=None,
-        label=self._last_label, feature_id="",
+        label="", feature_id="",
       )
       self.command = cmd
       self._last_mode = "release"
@@ -603,12 +640,15 @@ class RamHdGpsLong:
       return self._a_gps
 
     if self._a_gps is None:
-      # Start from the planner request so the first GPS sample is not a step.
-      self._a_gps = a_target
+      # Seed from the planner request so GPS can ramp in, but never below GPS's own request.
+      self._a_gps = max(a_target, desired)
+    # The GPS ceiling must never be lower than what GPS itself requested.
+    self._a_gps = max(self._a_gps, desired)
     if desired < self._a_gps:
       self._a_gps = max(desired, self._a_gps - step)
     else:
       self._a_gps = min(desired, self._a_gps + step)
+    self._a_gps = max(self._a_gps, desired)
     return self._a_gps
 
   def apply(self, a_target: float, v_cruise: float) -> tuple[float, float]:
