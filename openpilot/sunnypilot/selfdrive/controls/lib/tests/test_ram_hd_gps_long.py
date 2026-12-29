@@ -1,0 +1,274 @@
+"""
+Copyright (c) 2021-, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+"""
+import math
+import os
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import (
+  NO_LEAD_COAST_ACCEL, is_ram_hd_long, limit_no_lead_decel,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_gps_long import (
+  COAST_ACCEL, COAST_END_M, GPS_STALE_S, MPH_TO_MS, SLOWDOWN_DECEL,
+  GpsFix, RamHdGpsLong, decel_distance_m, load_spots, match_path, read_gps_fix,
+  replay_drive, summarize_replay,
+)
+
+SPOTS = load_spots()
+S1 = next(s for s in SPOTS["slowdowns"] if s["id"] == 1)
+L3 = next(s for s in SPOTS["lights"] if s["id"] == 3)
+L12 = next(s for s in SPOTS["lights"] if s["id"] == 12)
+L13 = next(s for s in SPOTS["lights"] if s["id"] == 13)
+CSV_CANDIDATES = [
+  os.environ.get("DEC29_DRIVE_CSV", ""),
+  "/home/ubuntu/.cursor/projects/agent-repos-sunnypilot/uploads/dec29_drive_5327.csv",
+]
+
+
+def _fix_at(path_pt, bearing, speed_ms=20.0, **kw) -> GpsFix:
+  lat, lon, _along = path_pt
+  defaults = dict(latitude=lat, longitude=lon, bearing_deg=bearing, speed_ms=speed_ms,
+                  has_fix=True, horizontal_accuracy=3.0, bearing_accuracy_deg=4.0, age_s=0.0,
+                  source="gpsLocationExternal")
+  defaults.update(kw)
+  return GpsFix(**defaults)
+
+
+def _point_along(feature, along_m):
+  path = feature["path"]
+  best = min(path, key=lambda p: abs(p[2] - along_m))
+  return best
+
+
+class TestMatchPath(unittest.TestCase):
+  def test_on_path_same_direction(self):
+    pt = _point_along(S1, -200)
+    m = match_path(pt[0], pt[1], S1["approach_bearing_deg"], S1["path"])
+    self.assertTrue(m.on_path)
+    self.assertLess(m.cross_track_m, 5.0)
+    self.assertAlmostEqual(m.along_m, -200, delta=30)
+
+  def test_opposite_direction_rejected(self):
+    pt = _point_along(S1, -200)
+    m = match_path(pt[0], pt[1], (S1["approach_bearing_deg"] + 180) % 360, S1["path"])
+    self.assertFalse(m.on_path)
+    self.assertGreater(m.heading_err_deg, 150)
+
+  def test_crossing_road_rejected(self):
+    # 80 m north of the eastbound approach, heading north: crossing road.
+    pt = _point_along(S1, -200)
+    lat = pt[0] + 80.0 / 110540.0
+    m = match_path(lat, pt[1], 0.0, S1["path"])
+    self.assertFalse(m.on_path)
+
+  def test_far_from_path_rejected(self):
+    pt = _point_along(L3, -150)
+    lon = pt[1] + 120.0 / (111320.0 * math.cos(math.radians(pt[0])))
+    m = match_path(pt[0], lon, L3["approach_bearing_deg"], L3["path"])
+    self.assertFalse(m.on_path)
+    self.assertGreater(m.cross_track_m, 40.0)
+
+
+class TestGpsValidity(unittest.TestCase):
+  def test_missing_fix_unusable(self):
+    fix = _fix_at(_point_along(S1, -100), S1["approach_bearing_deg"], has_fix=False)
+    self.assertFalse(fix.usable)
+
+  def test_stale_unusable(self):
+    fix = _fix_at(_point_along(S1, -100), S1["approach_bearing_deg"], age_s=GPS_STALE_S + 0.1)
+    self.assertFalse(fix.usable)
+
+  def test_poor_accuracy_unusable(self):
+    fix = _fix_at(_point_along(S1, -100), S1["approach_bearing_deg"], horizontal_accuracy=80.0)
+    self.assertFalse(fix.usable)
+
+  def test_prefers_gps_location_external(self):
+    ext = SimpleNamespace(latitude=S1["lat"], longitude=S1["lon"], bearingDeg=89.0, speed=20.0,
+                          hasFix=True, horizontalAccuracy=2.0, bearingAccuracyDeg=3.0)
+    qcom = SimpleNamespace(latitude=0.0, longitude=0.0, bearingDeg=0.0, speed=0.0,
+                           hasFix=False, horizontalAccuracy=0.0, bearingAccuracyDeg=180.0)
+    sm = {"gpsLocationExternal": ext, "gpsLocation": qcom}
+    fix = read_gps_fix(sm, now=10.0)
+    self.assertEqual(fix.source, "gpsLocationExternal")
+    self.assertTrue(fix.usable)
+
+  def test_falls_back_to_gps_location(self):
+    qcom = SimpleNamespace(latitude=S1["lat"], longitude=S1["lon"], bearingDeg=89.0, speed=20.0,
+                           hasFix=True, horizontalAccuracy=4.0, bearingAccuracyDeg=5.0)
+    sm = {"gpsLocation": qcom}
+    fix = read_gps_fix(sm, now=10.0)
+    self.assertEqual(fix.source, "gpsLocation")
+    self.assertTrue(fix.usable)
+
+
+class TestSlowdownAndCoast(unittest.TestCase):
+  def setUp(self):
+    self.ctl = RamHdGpsLong()
+
+  def test_slowdown_starts_early_enough(self):
+    v = 55.0 * MPH_TO_MS
+    target = S1["target_mph"] * MPH_TO_MS
+    need = decel_distance_m(v, target, SLOWDOWN_DECEL)
+    self.assertGreater(need, 200.0)
+    # Far out: matched path, not yet slowing.
+    far = _fix_at(_point_along(S1, -850), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(far, v, False, 0.05, now=1.0)
+    self.assertFalse(cmd.active)
+    # Inside the 1 m/s^2 window: slowdown active, cap at or below current speed.
+    near_along = -(need - 10.0)
+    near = _fix_at(_point_along(S1, near_along), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(near, v, False, 0.05, now=2.0)
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "slowdown")
+    self.assertLessEqual(cmd.v_cap, v + 1e-6)
+    self.assertIsNotNone(cmd.a_request)
+    self.assertGreaterEqual(cmd.a_request, -SLOWDOWN_DECEL - 1e-6)
+    self.assertLessEqual(cmd.a_request, 0.0)
+
+  def test_slowdown_holds_then_releases(self):
+    v = S1["target_mph"] * MPH_TO_MS
+    at_spot = _fix_at(_point_along(S1, 0), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(at_spot, v, False, 0.05, now=1.0)
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "hold")
+    self.assertAlmostEqual(cmd.v_cap, v, places=3)
+
+    hold = _fix_at(_point_along(S1, 50), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(hold, v, False, 0.05, now=2.0)
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "hold")
+
+    after = _fix_at(_point_along(S1, S1["hold_after_m"] + 50), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(after, v, False, 0.05, now=3.0)
+    # Past the hold window the cap releases smoothly rather than jumping off.
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "release")
+    self.assertGreater(cmd.v_cap, v)
+
+  def test_never_raises_planner_accel_or_speed(self):
+    v = 50.0 * MPH_TO_MS
+    near = _fix_at(_point_along(S1, -150), S1["approach_bearing_deg"], speed_ms=v)
+    self.ctl.update(near, v, False, 0.05, now=1.0)
+    a, v_cruise = self.ctl.apply(-1.6, 30.0)
+    self.assertLessEqual(a, -1.6 + 1e-9)
+    self.assertLessEqual(v_cruise, 30.0)
+    a2, v2 = self.ctl.apply(0.8, 12.0)
+    self.assertLessEqual(a2, 0.8)
+    self.assertLessEqual(v2, 12.0)
+
+  def test_coast_window_and_resume(self):
+    v = 55.0 * MPH_TO_MS
+    start = _fix_at(_point_along(L3, -200), L3["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(start, v, False, 0.05, now=1.0)
+    self.assertTrue(cmd.active)
+    self.assertEqual(cmd.mode, "coast")
+    self.assertEqual(cmd.feature_id, "L3")
+    a, _ = self.ctl.apply(0.7, 25.0)
+    self.assertLessEqual(a, COAST_ACCEL + 1e-9)
+    # Planner wanting more decel still wins.
+    a_hard, _ = self.ctl.apply(-1.8, 25.0)
+    self.assertAlmostEqual(a_hard, -1.8)
+
+    after = _fix_at(_point_along(L3, -COAST_END_M + 15), L3["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(after, v, False, 0.05, now=2.0)
+    self.assertFalse(cmd.active)
+    self.assertNotEqual(cmd.mode, "coast")
+
+  def test_gas_cancels_coast_for_this_pass(self):
+    v = 50.0 * MPH_TO_MS
+    pt = _point_along(L3, -200)
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    self.assertEqual(cmd.mode, "coast")
+    cmd = self.ctl.update(_fix_at(pt, L3["approach_bearing_deg"], speed_ms=v), v, True, 0.05, now=1.1)
+    self.assertFalse(cmd.active)
+    self.assertTrue(cmd.cancelled, cmd)
+    # Still cancelled later in the same window, even after gas is released.
+    later = _point_along(L3, -140)
+    cmd = self.ctl.update(_fix_at(later, L3["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=2.0)
+    self.assertFalse(cmd.active)
+    self.assertTrue(cmd.cancelled)
+
+  def test_gps_loss_releases_slowdown(self):
+    v = 50.0 * MPH_TO_MS
+    near = _fix_at(_point_along(S1, -150), S1["approach_bearing_deg"], speed_ms=v)
+    cmd = self.ctl.update(near, v, False, 0.05, now=1.0)
+    self.assertTrue(cmd.active)
+    lost = _fix_at(_point_along(S1, -140), S1["approach_bearing_deg"], speed_ms=v, has_fix=False)
+    cmd = self.ctl.update(lost, v, False, 0.2, now=1.2)
+    self.assertEqual(cmd.mode, "release")
+    self.assertGreater(cmd.v_cap, self.ctl._v_cap - 1.0)
+
+  def test_lights_12_and_13_do_not_overlap_coast(self):
+    v = 25.0 * MPH_TO_MS
+    # Sitting at light 12, heading east: light 13 must not coast yet.
+    at_l12 = _fix_at(_point_along(L12, -20), L12["approach_bearing_deg"], speed_ms=0.2)
+    cmd = self.ctl.update(at_l12, 0.2, False, 0.05, now=1.0)
+    self.assertNotEqual(cmd.feature_id, "L13")
+    self.assertNotEqual(cmd.mode, "coast")
+
+    # After the turn, light 13 coast window.
+    ctl = RamHdGpsLong()
+    in_l13 = _fix_at(_point_along(L13, -120), L13["approach_bearing_deg"], speed_ms=v)
+    cmd = ctl.update(in_l13, v, False, 0.05, now=2.0)
+    self.assertEqual(cmd.mode, "coast")
+    self.assertEqual(cmd.feature_id, "L13")
+
+  def test_failure_fails_safe(self):
+    self.ctl.spots = {"slowdowns": [{"id": 1}], "lights": []}  # malformed
+    cmd = self.ctl.update(_fix_at(_point_along(S1, -100), 89.0), 20.0, False, 0.05, now=1.0)
+    self.assertFalse(cmd.active)
+    a, v = self.ctl.apply(-0.4, 25.0)
+    self.assertEqual((a, v), (-0.4, 25.0))
+
+
+class TestNoLeadUnchangedElsewhere(unittest.TestCase):
+  def test_no_lead_floor_still_applies_away_from_gps(self):
+    # Existing floor: no lead, cruise, small overspeed -> coast-level floor.
+    a = limit_no_lead_decel(-0.4, 20.0, 20.0, has_lead=False, plan_cruise=True)
+    self.assertEqual(a, NO_LEAD_COAST_ACCEL)
+
+  def test_gps_apply_runs_after_floor_and_can_slow(self):
+    ctl = RamHdGpsLong()
+    v = 50.0 * MPH_TO_MS
+    ctl.update(_fix_at(_point_along(S1, -120), S1["approach_bearing_deg"], speed_ms=v), v, False, 0.05, now=1.0)
+    floored = limit_no_lead_decel(-1.0, v, v, has_lead=False, plan_cruise=True)
+    self.assertEqual(floored, NO_LEAD_COAST_ACCEL)
+    applied, _ = ctl.apply(floored, v)
+    self.assertLess(applied, floored)
+    self.assertGreaterEqual(applied, -SLOWDOWN_DECEL - 1e-6)
+
+  def test_only_ram_hd_openpilot_long(self):
+    cp = SimpleNamespace(brand="chrysler", carFingerprint="RAM_HD_5TH_GEN", openpilotLongitudinalControl=True)
+    self.assertTrue(is_ram_hd_long(cp))
+    cp.openpilotLongitudinalControl = False
+    self.assertFalse(is_ram_hd_long(cp))
+
+
+class TestReplayDrive(unittest.TestCase):
+  def test_dec29_drive_activates_each_spot_and_light_once(self):
+    csv_path = next((p for p in CSV_CANDIDATES if p and Path(p).is_file()), None)
+    if csv_path is None:
+      self.skipTest("dec29_drive.csv is not present")
+    samples = replay_drive(csv_path)
+    summary = summarize_replay(samples, SPOTS)
+    self.assertEqual(summary["false_active"], 0)
+    for row in summary["slowdowns"]:
+      self.assertEqual(row["activations"], 1, row)
+      self.assertIsNotNone(row["t_start"], row)
+    for row in summary["lights"]:
+      self.assertEqual(row["activations"], 1, row)
+      self.assertIsNotNone(row["t_start"], row)
+      # Coast, when it ran, stayed in the mapped window.
+      if row["along_start"] is not None and not row["cancelled"]:
+        light = next(L for L in SPOTS["lights"] if f"L{L['id']}" == row["id"])
+        self.assertGreaterEqual(row["along_start"], -light["coast_start_m"] - 30.0, row)
+        self.assertLessEqual(row["along_end"], -COAST_END_M + 30.0, row)
+
+
+if __name__ == "__main__":
+  unittest.main()

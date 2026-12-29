@@ -151,6 +151,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                         CONTROL_N_T_IDX, action_t=action_t))
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.output_a_target = self.limit_no_lead_decel(sm, self.output_a_target, v_ego, v_cruise, self.output_should_stop, self.fcw)
+    # GPS slowdown/coast after the no-lead floor: the buffer must not cancel a mapped slowdown.
+    self.output_a_target = self.apply_gps_long(self.output_a_target, v_cruise)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

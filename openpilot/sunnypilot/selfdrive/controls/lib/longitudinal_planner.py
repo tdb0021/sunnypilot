@@ -11,6 +11,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import is_ram_hd_long, limit_no_lead_decel
+from openpilot.sunnypilot.selfdrive.controls.lib.ram_hd_gps_long import RamHdGpsLong
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
@@ -45,6 +46,12 @@ class LongitudinalPlannerSP:
     self.no_lead_buffer = is_ram_hd_long(CP)
     # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
     mpc.fade_stop_distance = is_ram_hd_long(CP)
+    self.gps_long = None
+    if is_ram_hd_long(CP):
+      try:
+        self.gps_long = RamHdGpsLong()
+      except Exception:
+        self.gps_long = None
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -77,6 +84,22 @@ class LongitudinalPlannerSP:
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
+
+    # Ram HD GPS slowdowns: lower the cruise target only. Never raise it.
+    if self.gps_long is not None:
+      try:
+        dt = getattr(self, "dt", 0.05) or 0.05
+        gas = bool(getattr(CS, "gasPressed", False))
+        cmd = self.gps_long.update_from_sm(sm, v_ego, gas, dt)
+        if cmd.active and cmd.v_cap < self.output_v_target:
+          self.output_v_target = float(cmd.v_cap)
+          # Non-cruise source so the Ram HD no-lead buffer does not wind gas against the slowdown.
+          if self.source == LongitudinalPlanSource.cruise:
+            self.source = LongitudinalPlanSource.speedLimitAssist
+        elif cmd.active and cmd.mode == "coast" and self.source == LongitudinalPlanSource.cruise:
+          self.source = LongitudinalPlanSource.speedLimitAssist
+      except Exception:
+        pass
     return self.output_v_target, self.output_a_target
 
   def _update_curve_speed(self) -> None:
@@ -94,6 +117,16 @@ class LongitudinalPlannerSP:
     # the floor is only for plain cruise; the plan source (self.mpc.source) was set in the same update as a_target
     plan_cruise = self.mpc.source == log.LongitudinalPlan.LongitudinalPlanSource.cruise
     return limit_no_lead_decel(a_target, v_ego, v_cruise, has_lead, should_stop, sm['controlsState'].forceDecel, fcw, plan_cruise)
+
+  def apply_gps_long(self, a_target: float, v_cruise: float) -> float:
+    """Apply GPS slowdown/coast after the no-lead floor so that floor cannot cancel it."""
+    if self.gps_long is None:
+      return a_target
+    try:
+      a_out, _ = self.gps_long.apply(a_target, v_cruise)
+      return a_out
+    except Exception:
+      return a_target
 
   def update(self, sm: messaging.SubMaster) -> None:
     self._update_curve_speed()
