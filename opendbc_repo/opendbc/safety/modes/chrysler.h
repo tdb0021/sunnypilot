@@ -55,9 +55,15 @@
 #define CHRYSLER_RAM_HD_Center_Stack_2   0x28AU
 
 #ifdef ALLOW_DEBUG
+// Ram HD STEERING_LEVERS (0x318) on CAN-C bus 0. SCCM already broadcasts this ID at ~10 Hz,
+// so check_relay stays false. Scoped to Ram HD ALLOW_DEBUG TX lists only. 0x620 is not allowed.
+#define CHRYSLER_RAM_HD_BLINKER_TX_MSGS                      \
+  {0x318U, 0, 8, .check_relay = false},  /* turn signal pulse */
+
 #define CHRYSLER_RAM_HD_COMMON_TX_MSGS                       \
   {CHRYSLER_RAM_HD_LKAS_COMMAND, 0, 8, .check_relay = true}, \
-  {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},
+  {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},       \
+  CHRYSLER_RAM_HD_BLINKER_TX_MSGS
 #endif
 
 typedef struct {

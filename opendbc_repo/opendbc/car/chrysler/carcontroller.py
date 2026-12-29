@@ -5,7 +5,9 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
+from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
+from opendbc.car.chrysler.wp_board import board_compatible, in_forward_shifter, spoof_requested
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
 from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
@@ -50,6 +52,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # Ram HD lane-keep icon: saturation timer (s) and the side of the last saturated request (+1 left, -1 right).
     self.lat_sat_time = 0.0
     self.lat_sat_dir = 0
+    # Auto-confirmed lane change: two single-frame 0x318 left pulses.
+    self.ram_hd_auto_blinker = RamHdAutoBlinker()
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
@@ -134,7 +138,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # TODO: can we make this more sane? why is it different for all the cars?
       lkas_control_bit = self.lkas_control_bit_prev
       if self.CP_SP.flags & ChryslerFlagsSP.NO_MIN_STEERING_SPEED or self.CP.carFingerprint in RAM_DT:
-        lkas_control_bit = CarControllerExt.get_lkas_control_bit(self, CS, CC, lkas_control_bit)
+        lkas_control_bit = CarControllerExt.get_lkas_control_bit(self, CS, CC, lkas_control_bit, CC_SP, now_nanos)
       elif CS.out.vEgo > self.CP.minSteerSpeed:
         lkas_control_bit = True
       elif self.CP.flags & ChryslerFlags.HIGHER_MIN_STEERING_SPEED:
@@ -164,7 +168,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if self.CP.carFingerprint in RAM_HD:
         self._update_lat_saturation(CC, CS, lkas_active and lkas_control_bit, apply_torque)
 
-      can_sends.append(chryslercan.create_lkas_command(self.packer, self.CP, int(apply_torque), lkas_control_bit))
+      wp_spoof_req = self._ram_hd_wp_spoof_req(CC, CC_SP, CS, now_nanos)
+      can_sends.append(chryslercan.create_lkas_command(self.packer, self.CP, int(apply_torque), lkas_control_bit, wp_spoof_req))
 
     if self.frame % 10 == 0 and self.CP.carFingerprint not in (RAM_CARS | CUSW_CARS):
       can_sends.append(MadsCarController.create_lkas_heartbit(self.packer, CS.lkas_heartbit, self.mads))
@@ -175,6 +180,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.CP.openpilotLongitudinalControl:
       can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
 
+    can_sends.extend(self._ram_hd_auto_blinker(CC, CS, now_nanos))
+
     self.frame += 1
 
     new_actuators = CC.actuators.as_builder()
@@ -183,6 +190,33 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     new_actuators.accel = self.accel
 
     return new_actuators, can_sends
+
+  def _ram_hd_wp_spoof_req(self, CC, CC_SP, CS, now_nanos):
+    """Request the WP speed spoof only on a Ram HD with a fresh 0xA5 board."""
+    if self.CP.carFingerprint not in RAM_HD:
+      return False
+    if not (self.CP_SP.flags & ChryslerFlagsSP.NO_MIN_STEERING_SPEED):
+      return False
+    if not spoof_requested(CC, CC_SP):
+      return False
+    # Drop the request out of drive so the board ramps down. Resume on drive/low/manual.
+    if not in_forward_shifter(CS.out.gearShifter, getattr(CS, "gear_state", None)):
+      return False
+    return board_compatible(getattr(CS, "wp_board_dat", None), getattr(CS, "wp_board_nanos", 0), now_nanos)
+
+  def _ram_hd_auto_blinker(self, CC, CS, now_nanos):
+    """Append at most one 0x318 frame. Does not touch LKAS/DAS output."""
+    if self.CP.carFingerprint not in RAM_HD:
+      self.ram_hd_auto_blinker.reset()
+      return []
+
+    # controlsd sets CC.leftBlinker only once the lane change has started on Ram HD.
+    # Manual stalk lane changes already have live stalk bits set, so TX is skipped.
+    request = bool(CC.latActive and CC.longActive and CC.leftBlinker and
+                   not CS.out.leftBlinker and not CS.out.rightBlinker and
+                   not CS.out.brakePressed)
+    return self.ram_hd_auto_blinker.update(
+      request, CS.steering_levers_dat, CS.steering_levers_nanos, now_nanos, CS.out.brakePressed)
 
   def _update_lat_saturation(self, CC, CS, steering, apply_torque):
     """Ram HD lane-keep icon: openpilot's steer-saturated test, run on what the car code sees.
@@ -486,8 +520,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         self.decel_ramp = None
         torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
         if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
-          # Drag uses the HUD lead flag. A visible lead keeps the lead-present drag rule.
-          lead_for_drag = CC.hudControl.leadVisible
+          # irrelevantLead is the far-cruise gate. False keeps today's leadVisible drag behavior.
+          lead_for_drag = CC.hudControl.leadVisible and not CC_SP.irrelevantLead
           torque = self._drag_window_torque(torque, accel, v_ego, self.a_ego_filt, CC.hudControl.setSpeed,
                                             lead_for_drag)
         else:

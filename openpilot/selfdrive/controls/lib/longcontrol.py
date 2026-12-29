@@ -3,6 +3,9 @@ from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
+from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import NO_LEAD_PI_FLOOR, no_lead_buffer_integrator, \
+  NO_LEAD_OVS_PI_MIN, NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_SLEW
+from opendbc.car.chrysler.values import CarControllerParams
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
@@ -47,11 +50,17 @@ class LongControl:
     self.pid = PIDController(0.0, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
                              rate=1 / DT_CTRL)
     self.last_output_accel = 0.0
+    # Ram HD no-lead overspeed: True while the gentle friction-brake hold is being requested (see no_lead_buffer.py).
+    self.ovs_brake = False
+    self.no_lead_prev = False
 
   def reset(self):
     self.pid.reset()
+    self.ovs_brake = False
+    self.no_lead_prev = False
 
-  def update(self, active, CS, a_target, should_stop, accel_limits):
+  def update(self, active, CS, a_target, should_stop, accel_limits, in_buffer=False, gas_windup_ok=False,
+             ovs_ref=None, ovs_release=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -73,8 +82,51 @@ class LongControl:
 
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
-      output_accel = self.pid.update(error, speed=CS.vEgo,
-                                     feedforward=a_target)
+      no_lead = in_buffer or ovs_ref is not None
+      if ovs_ref is not None:
+        # Ram HD no-lead overspeed: track a mild measured decel, not the set speed; no wind-up past brake entry.
+        ff = max(a_target, ovs_ref)
+        output_accel = self.pid.update(ff - CS.aEgo, speed=CS.vEgo, feedforward=ff)
+        i_min = min(0.0, NO_LEAD_OVS_PI_MIN - ff)
+        if self.pid.i < i_min:
+          self.pid.i = i_min
+          output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+      elif in_buffer:
+        # Ram HD no-lead buffer (no_lead_buffer.in_no_lead_buffer): no gas wind-up over the set speed (under it,
+        # gas_windup_ok), and decel is kept at or above closed throttle (NO_LEAD_PI_FLOOR), never the friction brake.
+        i_prev = self.pid.i
+        output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target)
+        i_new = no_lead_buffer_integrator(i_prev, self.pid.i, a_target, gas_windup_ok)
+        if i_new != self.pid.i:
+          self.pid.i = i_new
+          output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+        if a_target > NO_LEAD_PI_FLOOR:
+          output_accel = max(output_accel, NO_LEAD_PI_FLOOR)  # belt and braces: no friction brake from the PI in the buffer
+      else:
+        output_accel = self.pid.update(error, speed=CS.vEgo,
+                                       feedforward=a_target)
+
+      released = False
+      if self.ovs_brake:
+        if ovs_release or not no_lead:
+          self.ovs_brake = False
+          if no_lead:
+            # Back at the set speed: hand back at the brake exit value with nothing stored in the integrator.
+            self.pid.i = CarControllerParams.BRAKE_EXIT_ACCEL - self.pid.f
+            output_accel = CarControllerParams.BRAKE_EXIT_ACCEL
+            released = True
+      elif ovs_ref is not None and self.last_output_accel <= CarControllerParams.BRAKE_ENTER_ACCEL:
+        # The last request put the carcontroller in brake mode: ACC_DECEL is now a measured-decel target.
+        self.ovs_brake = True
+      if self.ovs_brake:
+        output_accel = min(ovs_ref if ovs_ref is not None else NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_OVS_BRAKE_HOLD)
+      elif no_lead and self.no_lead_prev and not released:
+        step = NO_LEAD_SLEW * DT_CTRL
+        slewed = float(np.clip(output_accel, self.last_output_accel - step, self.last_output_accel + step))
+        if slewed != output_accel:
+          self.pid.i += slewed - output_accel  # keep the integrator equal to what was sent
+          output_accel = slewed
+      self.no_lead_prev = no_lead
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel

@@ -10,8 +10,12 @@ from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer, get_aler
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.wrap_text import wrap_text
+from openpilot.selfdrive.ui.sunnypilot.onroad.pass_timer_bar import pass_timer_fill_width
 
 ALERT_LINE_SPACING = 15
+TIMER_BAR_HEIGHT = 14
+TIMER_BAR_GAP = 18
+TIMER_BAR_INSET = 24
 
 
 class AlertRendererSP(AlertRenderer):
@@ -30,6 +34,8 @@ class AlertRendererSP(AlertRenderer):
       total_text_height = len(lines1) * measure_text_cached(self.font_bold, "A", ALERT_FONT_BIG).y
       if lines2:
         total_text_height += ALERT_LINE_SPACING + len(lines2) * measure_text_cached(self.font_regular, "A", ALERT_FONT_SMALL).y
+      if self._pass_timer_active():
+        total_text_height += TIMER_BAR_GAP + TIMER_BAR_HEIGHT
 
       curr_y = rect.y + (rect.height - total_text_height) / 2
 
@@ -44,6 +50,8 @@ class AlertRendererSP(AlertRenderer):
           line_height = measure_text_cached(self.font_regular, alert.text2, ALERT_FONT_SMALL).y
           self._draw_line_centered(line, rl.Rectangle(rect.x, curr_y, rect.width, line_height), self.font_regular, ALERT_FONT_SMALL)
           curr_y += line_height
+
+      self._draw_pass_timer_bar(rect, curr_y)
 
     else:
       super()._draw_text(rect, alert)
@@ -97,7 +105,37 @@ class AlertRendererSP(AlertRenderer):
         lines2 = wrap_text(self.font_regular, alert.text2, ALERT_FONT_SMALL, wrap_width)
         line_height2 = measure_text_cached(self.font_regular, alert.text2, ALERT_FONT_SMALL).y
         height += int(ALERT_LINE_SPACING + len(lines2) * line_height2)
+      if self._pass_timer_active():
+        height += TIMER_BAR_GAP + TIMER_BAR_HEIGHT
     else:
       height = ALERT_HEIGHTS.get(size, 271)
 
     return int(height)
+
+  def _pass_timer_active(self) -> bool:
+    if not ui_state.received_since_started('modelDataV2SP'):
+      return False
+    try:
+      return bool(ui_state.sm['modelDataV2SP'].ramHdPassPromptActive)
+    except Exception:
+      return False
+
+  def _pass_timer_progress(self) -> float:
+    try:
+      return float(max(0.0, min(1.0, ui_state.sm['modelDataV2SP'].ramHdPassPromptProgress)))
+    except Exception:
+      return 0.0
+
+  def _draw_pass_timer_bar(self, rect: rl.Rectangle, text_bottom: float) -> None:
+    if not self._pass_timer_active():
+      return
+    progress = self._pass_timer_progress()
+    bar_w = max(0.0, rect.width - 2 * TIMER_BAR_INSET)
+    bar_x = rect.x + TIMER_BAR_INSET
+    bar_y = text_bottom + TIMER_BAR_GAP
+    track = rl.Rectangle(bar_x, bar_y, bar_w, TIMER_BAR_HEIGHT)
+    rl.draw_rectangle_rounded(track, 0.6, 8, rl.Color(255, 255, 255, 50))
+    fill_w = pass_timer_fill_width(progress, bar_w)
+    if fill_w > 1.0:
+      fill = rl.Rectangle(bar_x, bar_y, fill_w, TIMER_BAR_HEIGHT)
+      rl.draw_rectangle_rounded(fill, 0.6, 8, rl.Color(255, 255, 255, 220))

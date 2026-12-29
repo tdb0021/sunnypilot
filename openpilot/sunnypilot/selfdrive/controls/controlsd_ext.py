@@ -36,6 +36,7 @@ class ControlsExt(ModelStateBase):
 
     self.sm_services_ext = ['radarState', 'selfdriveStateSP']
     self.pm_services_ext = ['carControlSP']
+    self.irrelevant_lead = False
 
   def initialize_lateral_control(self, lac, CI, dt):
     if self.CP.lateralTuning.which() == 'torque' and self.params.get("TorqueControlTune") == 0.0:
@@ -108,8 +109,10 @@ class ControlsExt(ModelStateBase):
       'vTarget': icbm_src.vTarget,
     }
 
+    # Set in Controls.state_control for Ram HD. False leaves the drag rule on today's leadVisible path.
     return custom.CarControlSP.new_message(leadOne=self._leads[0], leadTwo=self._leads[1], mads=mads,
-                                           intelligentCruiseButtonManagement=icbm)
+                                           intelligentCruiseButtonManagement=icbm,
+                                           irrelevantLead=self.irrelevant_lead)
 
   @staticmethod
   def publish_ext(CC_SP: custom.CarControlSP, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

@@ -77,7 +77,7 @@ static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw,
   a2=(a2-a1);
   a1=arg[3]? arg[3][5] : 0;
   a3=casadi_sq(a0);
-  a4=5.;
+  a4=4.;
   a3=(a3/a4);
   a4=arg[3]? arg[3][4] : 0;
   a4=(a4*a0);
