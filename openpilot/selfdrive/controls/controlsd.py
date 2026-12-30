@@ -173,8 +173,16 @@ class Controls(ControlsExt):
                               long_plan.shouldStop, long_plan.fcw, long_plan.aTarget):
         ovs_ref = no_lead_overspeed_ref(CS.vEgo, v_cruise)
       ovs_release = CS.vEgo - v_cruise <= NO_LEAD_OVS_RELEASE
+    # Calibrated car-frame pitch (same pose lateral already uses). Positive pitch is nose-up / uphill.
+    pitch = None
+    pose_valid = False
+    if (self.calibrated_pose is not None and self.pose_calibrator.calib_valid and
+        self.sm.valid['deviceMotion'] and self.sm.alive['deviceMotion']):
+      pitch = float(self.calibrated_pose.orientation.pitch)
+      pose_valid = math.isfinite(pitch)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-                                            in_buffer, gas_windup_ok, ovs_ref, ovs_release))
+                                            in_buffer, gas_windup_ok, ovs_ref, ovs_release,
+                                            pitch=pitch, pose_valid=pose_valid))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

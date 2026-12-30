@@ -5,6 +5,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import NO_LEAD_PI_FLOOR, no_lead_buffer_integrator, \
   NO_LEAD_OVS_PI_MIN, NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_SLEW
+from openpilot.sunnypilot.selfdrive.controls.lib.grade_ff import GradeFF, ram_hd_grade_ff_enabled
 from opendbc.car.chrysler.values import CarControllerParams
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
@@ -53,14 +54,30 @@ class LongControl:
     # Ram HD no-lead overspeed: True while the gentle friction-brake hold is being requested (see no_lead_buffer.py).
     self.ovs_brake = False
     self.no_lead_prev = False
+    # Ram HD uphill grade FF. Off for every other car (and for SimpleNamespace test CPs).
+    self.grade_ff_enabled = ram_hd_grade_ff_enabled(CP)
+    self.grade_ff = GradeFF(dt=DT_CTRL)
+    self.last_grade_ff = 0.0
 
   def reset(self):
     self.pid.reset()
     self.ovs_brake = False
     self.no_lead_prev = False
+    # Pitch filter is cleared on disengage; the applied FF itself ramps to 0 in GradeFF.update.
+
+  def _grade_ff(self, active, CS, pitch, pose_valid, pid_state):
+    if not self.grade_ff_enabled:
+      self.last_grade_ff = 0.0
+      return 0.0
+    standstill = bool(getattr(CS, "standstill", False) or CS.cruiseState.standstill)
+    gas_pressed = bool(getattr(CS, "gasPressed", False))
+    self.last_grade_ff = self.grade_ff.update(
+      pitch, active=bool(active and pid_state), gas_pressed=gas_pressed, v_ego=float(CS.vEgo),
+      standstill=standstill, pose_valid=bool(pose_valid), disengage=not active)
+    return self.last_grade_ff
 
   def update(self, active, CS, a_target, should_stop, accel_limits, in_buffer=False, gas_windup_ok=False,
-             ovs_ref=None, ovs_release=False):
+             ovs_ref=None, ovs_release=False, pitch=None, pose_valid=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -68,6 +85,9 @@ class LongControl:
     self.long_control_state = long_control_state_trans(self.CP_SP, active, self.long_control_state,
                                                        should_stop, CS.brakePressed,
                                                        CS.cruiseState.standstill)
+    pid_state = self.long_control_state == LongCtrlState.pid
+    a_grade = self._grade_ff(active, CS, pitch, pose_valid, pid_state)
+
     if self.long_control_state == LongCtrlState.off:
       self.reset()
       output_accel = 0.
@@ -85,9 +105,12 @@ class LongControl:
       no_lead = in_buffer or ovs_ref is not None
       if ovs_ref is not None:
         # Ram HD no-lead overspeed: track a mild measured decel, not the set speed; no wind-up past brake entry.
-        ff = max(a_target, ovs_ref)
-        output_accel = self.pid.update(ff - CS.aEgo, speed=CS.vEgo, feedforward=ff)
-        i_min = min(0.0, NO_LEAD_OVS_PI_MIN - ff)
+        # Grade FF is part of the PID feedforward so anti-windup sees plan + grade before clipping.
+        # Keep the accel error on the overspeed ref; grade is not a new tracking target.
+        ovs_ff = max(a_target, ovs_ref)
+        ff = ovs_ff + a_grade
+        output_accel = self.pid.update(ovs_ff - CS.aEgo, speed=CS.vEgo, feedforward=ff)
+        i_min = min(0.0, NO_LEAD_OVS_PI_MIN - ovs_ff)
         if self.pid.i < i_min:
           self.pid.i = i_min
           output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
@@ -95,7 +118,7 @@ class LongControl:
         # Ram HD no-lead buffer (no_lead_buffer.in_no_lead_buffer): no gas wind-up over the set speed (under it,
         # gas_windup_ok), and decel is kept at or above closed throttle (NO_LEAD_PI_FLOOR), never the friction brake.
         i_prev = self.pid.i
-        output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target)
+        output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target + a_grade)
         i_new = no_lead_buffer_integrator(i_prev, self.pid.i, a_target, gas_windup_ok)
         if i_new != self.pid.i:
           self.pid.i = i_new
@@ -104,7 +127,7 @@ class LongControl:
           output_accel = max(output_accel, NO_LEAD_PI_FLOOR)  # belt and braces: no friction brake from the PI in the buffer
       else:
         output_accel = self.pid.update(error, speed=CS.vEgo,
-                                       feedforward=a_target)
+                                       feedforward=a_target + a_grade)
 
       released = False
       if self.ovs_brake:
