@@ -2,27 +2,36 @@
 """
 Replay Ram HD uphill grade feedforward on a CSV or whitespace table.
 
-Reuses the same shaping as LongControl (GradeFF): 1 s pitch low-pass, 0.7 deg
-deadband, 0.8 m/s^2 cap, 0.5 m/s^3 rate limit, uphill only, gated on enable /
-gas / speed / pose.
+Reuses the same v2 shaping as LongControl (GradeFF): learned pitch offset,
+1 s pitch low-pass, 1.0 deg deadband, 0.8 m/s^2 cap, 0.5 m/s^3 rate limit,
+uphill only, lead gate, set-speed fade, gated on enable / gas / speed / pose.
 
 Pitch sign: positive = nose up = uphill. Default pitch unit is radians
 (carControl.orientationNED[1] / calibrated pose). Use --pitch-deg if the
 column is already in degrees.
 
-Expected columns (header names, case-insensitive; aliases in parentheses):
+Required columns (header names, case-insensitive; aliases in parentheses):
   time (t)
   pitch
   v_ego (vEgo)
-  v_cruise (vCruise)          optional, printed only
-  a_target (aTarget)          optional, printed only
-  output (accel, longcontrol_output, actuators_accel)  optional, printed only
   gasPressed (gas_pressed, gas)
   enabled (longActive, long_active, active)
 
 Optional columns:
+  v_cruise (vCruise)          m/s, enables the set-speed fade when present
+  a_target (aTarget)          printed only
+  output (accel, longcontrol_output, actuators_accel)  printed only
   pose_valid (poseValid)      default 1
   standstill                  default 0; also inferred from v_ego ~ 0
+  aEgo (a_ego)                needed with brakePressed and steeringAngleDeg to learn offset
+  brakePressed (brake_pressed, brake)
+  steeringAngleDeg (steering_angle_deg, steer)
+  lead_present (leadPresent, leadOne_present, lead_status)
+  lead_dRel (lead_drel, dRel, leadOne_dRel)
+  radar_valid (radarValid)    default 1; 0 = stale radar, FF ramps to 0
+
+If aEgo / brakePressed / steeringAngleDeg are missing, offset learning is skipped.
+If lead columns are missing, the lead gate is off unless radar_valid is 0.
 
 Examples:
   python3 tools/ram_hd/grade_ff_replay.py drive.csv
@@ -43,7 +52,9 @@ for p in (REPO_ROOT, REPO_ROOT / "opendbc_repo"):
   if s not in sys.path:
     sys.path.insert(0, s)
 
-from openpilot.sunnypilot.selfdrive.controls.lib.grade_ff import DT_DEFAULT, GradeFF  # noqa: E402
+from openpilot.sunnypilot.selfdrive.controls.lib.grade_ff import (  # noqa: E402
+  DT_DEFAULT, GradeFF, close_lead_gate,
+)
 
 ALIASES = {
   "time": ("time", "t", "timestamp"),
@@ -56,6 +67,12 @@ ALIASES = {
   "enabled": ("enabled", "longactive", "long_active", "active", "longActive"),
   "pose_valid": ("pose_valid", "posevalid", "poseValid"),
   "standstill": ("standstill",),
+  "a_ego": ("aego", "a_ego", "aEgo"),
+  "brake": ("brakepressed", "brake_pressed", "brake", "brakePressed"),
+  "steer": ("steeringangledeg", "steering_angle_deg", "steer", "steeringAngleDeg"),
+  "lead_present": ("lead_present", "leadpresent", "leadone_present", "lead_status", "leadOne_present"),
+  "lead_drel": ("lead_drel", "leaddrel", "drel", "leadone_drel", "lead_dRel", "leadOne_dRel"),
+  "radar_valid": ("radar_valid", "radarvalid", "radarValid"),
 }
 
 
@@ -97,7 +114,6 @@ def load_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     dialect = csv.Sniffer().sniff(sample, delimiters=",\t ")
   except csv.Error:
     dialect = csv.excel
-  # Prefer comma if the header line has commas.
   first = text.splitlines()[0] if text.splitlines() else ""
   if "," in first:
     dialect = csv.excel
@@ -123,6 +139,12 @@ def replay(rows: list[dict[str, str]], fieldnames: list[str], pitch_deg: bool) -
   col_en = _pick(header_map, "enabled")
   col_pose = _pick(header_map, "pose_valid")
   col_stand = _pick(header_map, "standstill")
+  col_aego = _pick(header_map, "a_ego")
+  col_brake = _pick(header_map, "brake")
+  col_steer = _pick(header_map, "steer")
+  col_lead = _pick(header_map, "lead_present")
+  col_drel = _pick(header_map, "lead_drel")
+  col_radar = _pick(header_map, "radar_valid")
 
   missing = [name for name, col in (("time", col_time), ("pitch", col_pitch), ("v_ego", col_v),
                                     ("gasPressed", col_gas), ("enabled", col_en)) if col is None]
@@ -130,6 +152,7 @@ def replay(rows: list[dict[str, str]], fieldnames: list[str], pitch_deg: bool) -
     raise SystemExit("missing required columns: " + ", ".join(missing) +
                      f"\nfound: {', '.join(fieldnames)}")
 
+  can_learn = col_aego is not None and col_brake is not None and col_steer is not None
   grade = GradeFF(dt=DT_DEFAULT)
   out_rows: list[dict[str, float | int | str]] = []
   t_prev = None
@@ -145,6 +168,17 @@ def replay(rows: list[dict[str, str]], fieldnames: list[str], pitch_deg: bool) -
     standstill = False if col_stand is None else _as_bool(row[col_stand])
     if v_ego < 0.3:
       standstill = True
+    v_cruise = _as_float(row[col_vc]) if col_vc else None
+    if v_cruise is not None and not math.isfinite(v_cruise):
+      v_cruise = None
+
+    a_ego = _as_float(row[col_aego]) if can_learn else None
+    brake = _as_bool(row[col_brake]) if can_learn else False
+    steer = _as_float(row[col_steer]) if can_learn else None
+    radar_ok = True if col_radar is None else _as_bool(row[col_radar])
+    lead_present = _as_bool(row[col_lead]) if col_lead else False
+    lead_drel = _as_float(row[col_drel], float("inf")) if col_drel else float("inf")
+    lead_gate = (not radar_ok) or close_lead_gate(lead_present, lead_drel, v_ego)
 
     if t_prev is None or not math.isfinite(t) or not math.isfinite(t_prev):
       dt = DT_DEFAULT
@@ -156,19 +190,24 @@ def replay(rows: list[dict[str, str]], fieldnames: list[str], pitch_deg: bool) -
     a_ff = grade.update(pitch if math.isfinite(pitch) else None,
                         active=enabled, gas_pressed=gas, v_ego=v_ego,
                         standstill=standstill, pose_valid=pose_valid and math.isfinite(pitch),
-                        disengage=not enabled)
+                        disengage=not enabled, a_ego=a_ego, brake_pressed=brake,
+                        steering_angle_deg=steer, v_cruise=v_cruise,
+                        lead_gate=lead_gate, radar_ok=radar_ok)
     rec = {
       "i": i,
       "time": t,
       "pitch_rad": pitch,
       "pitch_deg": math.degrees(pitch) if math.isfinite(pitch) else float("nan"),
+      "pitch_corr_deg": math.degrees(grade.last_pitch_corr),
+      "offset_deg": grade.offset_deg,
       "pitch_filt_rad": grade.pitch_filter.x,
       "v_ego": v_ego,
-      "v_cruise": _as_float(row[col_vc]) if col_vc else float("nan"),
+      "v_cruise": v_cruise if v_cruise is not None else float("nan"),
       "a_target": _as_float(row[col_at]) if col_at else float("nan"),
       "output": _as_float(row[col_out]) if col_out else float("nan"),
       "gasPressed": int(gas),
       "enabled": int(enabled),
+      "gate": grade.last_gate,
       "a_grade": a_ff,
     }
     if col_out:
@@ -178,7 +217,8 @@ def replay(rows: list[dict[str, str]], fieldnames: list[str], pitch_deg: bool) -
 
 
 def print_rows(rows: list[dict]) -> None:
-  cols = ["time", "pitch_deg", "v_ego", "v_cruise", "a_target", "output", "gasPressed", "enabled", "a_grade"]
+  cols = ["time", "pitch_deg", "offset_deg", "pitch_corr_deg", "v_ego", "v_cruise",
+          "a_target", "output", "gasPressed", "enabled", "gate", "a_grade"]
   if rows and "output_plus_grade" in rows[0]:
     cols.append("output_plus_grade")
   print(",".join(cols))

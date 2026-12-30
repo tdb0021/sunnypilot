@@ -5,6 +5,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import NO_LEAD_PI_FLOOR, no_lead_buffer_integrator, \
   NO_LEAD_OVS_PI_MIN, NO_LEAD_OVS_BRAKE_HOLD, NO_LEAD_SLEW
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.grade_ff import GradeFF, ram_hd_grade_ff_enabled
 from opendbc.car.chrysler.values import CarControllerParams
 from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -58,6 +59,7 @@ class LongControl:
     self.grade_ff_enabled = ram_hd_grade_ff_enabled(CP)
     self.grade_ff = GradeFF(dt=DT_CTRL)
     self.last_grade_ff = 0.0
+    self._grade_ff_log_t = 0.0
 
   def reset(self):
     self.pid.reset()
@@ -65,19 +67,31 @@ class LongControl:
     self.no_lead_prev = False
     # Pitch filter is cleared on disengage; the applied FF itself ramps to 0 in GradeFF.update.
 
-  def _grade_ff(self, active, CS, pitch, pose_valid, pid_state):
+  def _grade_ff(self, active, CS, pitch, pose_valid, pid_state, v_cruise, lead_gate, radar_ok):
     if not self.grade_ff_enabled:
       self.last_grade_ff = 0.0
       return 0.0
     standstill = bool(getattr(CS, "standstill", False) or CS.cruiseState.standstill)
     gas_pressed = bool(getattr(CS, "gasPressed", False))
+    steer = getattr(CS, "steeringAngleDeg", None)
     self.last_grade_ff = self.grade_ff.update(
       pitch, active=bool(active and pid_state), gas_pressed=gas_pressed, v_ego=float(CS.vEgo),
-      standstill=standstill, pose_valid=bool(pose_valid), disengage=not active)
+      standstill=standstill, pose_valid=bool(pose_valid), disengage=not active,
+      a_ego=float(CS.aEgo), brake_pressed=bool(CS.brakePressed),
+      steering_angle_deg=None if steer is None else float(steer),
+      v_cruise=v_cruise, lead_gate=bool(lead_gate), radar_ok=bool(radar_ok))
+    self._grade_ff_log_t += DT_CTRL
+    if self._grade_ff_log_t >= 1.0:
+      self._grade_ff_log_t = 0.0
+      # controlsState.ufAccelCmd is pid.f, which includes this grade FF on Ram HD.
+      cloudlog.info("grade_ff a=%.3f offset_deg=%.3f gate=%s learned_s=%.1f ufAccelCmd_includes_grade_ff",
+                    self.last_grade_ff, self.grade_ff.offset_deg, self.grade_ff.last_gate,
+                    self.grade_ff.learned_time)
     return self.last_grade_ff
 
   def update(self, active, CS, a_target, should_stop, accel_limits, in_buffer=False, gas_windup_ok=False,
-             ovs_ref=None, ovs_release=False, pitch=None, pose_valid=False):
+             ovs_ref=None, ovs_release=False, pitch=None, pose_valid=False, v_cruise=None,
+             lead_gate=False, radar_ok=True):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -86,7 +100,7 @@ class LongControl:
                                                        should_stop, CS.brakePressed,
                                                        CS.cruiseState.standstill)
     pid_state = self.long_control_state == LongCtrlState.pid
-    a_grade = self._grade_ff(active, CS, pitch, pose_valid, pid_state)
+    a_grade = self._grade_ff(active, CS, pitch, pose_valid, pid_state, v_cruise, lead_gate, radar_ok)
 
     if self.long_control_state == LongCtrlState.off:
       self.reset()

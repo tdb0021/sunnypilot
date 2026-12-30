@@ -180,9 +180,20 @@ class Controls(ControlsExt):
         self.sm.valid['deviceMotion'] and self.sm.alive['deviceMotion']):
       pitch = float(self.calibrated_pose.orientation.pitch)
       pose_valid = math.isfinite(pitch)
+    # radarState is already subscribed via ControlsExt.sm_services_ext. Stale/invalid: fail safe, no grade FF.
+    radar_ok = bool(self.sm.valid.get('radarState', False) and self.sm.alive.get('radarState', False))
+    lead_gate = False
+    if radar_ok:
+      lead = self.sm['radarState'].leadOne
+      lead_present = bool(getattr(lead, "present", False) or getattr(lead, "status", False))
+      lead_gate = lead_present and float(lead.dRel) < 4.0 * float(CS.vEgo)
+    else:
+      lead_gate = True
+    v_cruise_ms = float(CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
                                             in_buffer, gas_windup_ok, ovs_ref, ovs_release,
-                                            pitch=pitch, pose_valid=pose_valid))
+                                            pitch=pitch, pose_valid=pose_valid, v_cruise=v_cruise_ms,
+                                            lead_gate=lead_gate, radar_ok=radar_ok))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
