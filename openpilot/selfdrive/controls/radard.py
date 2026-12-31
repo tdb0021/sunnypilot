@@ -18,7 +18,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.car.chrysler.ram_hd_radar_spoof import (
   TRACK_ID as RAM_HD_RADAR_TRACK_ID, RAM_HD_RADAR_MODEL_PROB, RamHdLeadSelector,
-  radar_enabled, ram_hd_fuse_lead,
+  radar_enabled, ram_hd_drop_duplicate_lead_two, ram_hd_fuse_lead, ram_hd_tracks_for_lead_two,
 )
 
 
@@ -294,8 +294,12 @@ class RadarD:
                           self.CP, self.CP_SP, low_speed_override=True)
       self.radar_state.leadOne = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
                                                       self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector)
-      self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
-                                          self.CP, self.CP_SP, low_speed_override=False)
+      lead_two_tracks = ram_hd_tracks_for_lead_two(self.tracks, radar_enabled(self.CP))
+      lead_two = get_lead(self.v_ego, self.ready, lead_two_tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
+                          self.CP, self.CP_SP, low_speed_override=False)
+      if radar_enabled(self.CP):
+        lead_two = ram_hd_drop_duplicate_lead_two(self.radar_state.leadOne, lead_two)
+      self.radar_state.leadTwo = lead_two
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None

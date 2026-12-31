@@ -157,7 +157,7 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertEqual(len(last.points), 1)
     pt = last.points[0]
     self.assertEqual(pt.trackId, TRACK_ID)
-    self.assertAlmostEqual(pt.dRel, 35 - LEAD_BIAS_M)
+    self.assertAlmostEqual(pt.dRel, 35 - LEAD_BIAS_M, places=5)
     self.assertEqual(pt.yRel, 0.0)
     measured = getattr(pt, "measured", None)
     if measured is None:
@@ -180,8 +180,14 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertIsNone(lead_drel(0x00))
     self.assertIsNone(lead_drel(0xFE))
     self.assertIsNone(lead_drel(0xFF))
-    self.assertAlmostEqual(lead_drel(3), 0.0)
-    self.assertAlmostEqual(lead_drel(40), 36.5)
+    self.assertAlmostEqual(lead_drel(3), 3.0 - LEAD_BIAS_M)
+    self.assertAlmostEqual(lead_drel(40), 40.0 - LEAD_BIAS_M)
+    # Live c6d8747d sample: old dRel was ~3 m short of vision. byte7 ~= reported + 3.5.
+    # offset = byte7 - vision dRel, vision dRel = model x - 1.52.
+    reported = (28.5 + 30.5) / 2.0
+    vision = ((33.0 - 1.52) + (34.2 - 1.52)) / 2.0
+    byte7 = reported + 3.5
+    self.assertAlmostEqual(byte7 - vision, LEAD_BIAS_M, places=1)
     samples = deque((i * 0.06, 50.0 - i) for i in range(10))
     self.assertAlmostEqual(vrel_from_window(samples), -1.0 / 0.06, places=5)
     filt = LeadFilter()
@@ -507,7 +513,26 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertIn("ram_hd_lead_fallback", src)
     self.assertIn("ram_hd_fuse_lead", src)
     self.assertIn("radar_enabled", src)
+    self.assertIn("ram_hd_tracks_for_lead_two", src)
+    self.assertIn("ram_hd_drop_duplicate_lead_two", src)
     self.assertNotIn("ram_hd_should_prefer_vision", src)
+
+  def test_lead_two_excludes_synthetic_track_and_same_car(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import (
+      ram_hd_drop_duplicate_lead_two, ram_hd_tracks_for_lead_two,
+    )
+    tracks = {TRACK_ID: "radar", 7: "other"}
+    self.assertEqual(ram_hd_tracks_for_lead_two(tracks, True), {7: "other"})
+    self.assertEqual(ram_hd_tracks_for_lead_two(tracks, False), tracks)
+
+    lead_one = {"present": True, "dRel": 27.5, "radar": False}
+    same = {"present": True, "dRel": 24.5, "radar": True, "radarTrackId": TRACK_ID}
+    self.assertFalse(ram_hd_drop_duplicate_lead_two(lead_one, same)["present"])
+    vision_same = {"present": True, "dRel": 31.0, "radar": False, "radarTrackId": -1}
+    lead_one_close = {"present": True, "dRel": 27.5}
+    self.assertFalse(ram_hd_drop_duplicate_lead_two(lead_one_close, vision_same)["present"])
+    farther = {"present": True, "dRel": 40.0, "radar": False, "radarTrackId": -1}
+    self.assertTrue(ram_hd_drop_duplicate_lead_two(lead_one, farther)["present"])
 
 
 if __name__ == "__main__":

@@ -46,7 +46,14 @@ SPOOF_BUS2_ADDRS = {
 }
 
 DBC_NAME = "chrysler_ram_hd_generated"
-LEAD_BIAS_M = 3.5
+# DAS_4 byte 7 minus vision dRel. Stock-ACC logs were not available here.
+# Live c6d8747d: after the old 3.5 m subtraction, radar leadOne read 28.5-30.5 m
+# while model x was 33.0-34.2 m, so vision dRel (x - 1.52) was 31.5-32.7 m.
+# Mean radar report 29.5 m was 2.6 m short of mean vision dRel 32.1 m.
+# Raw byte7 is therefore about 29.5 + 3.5 = 33.0 m, and
+# offset = byte7 - (model x - RADAR_TO_CAMERA) ~= 33.0 - 32.1 = 0.9 m.
+LEAD_BIAS_M = 0.9
+LEAD_TWO_SAME_M = 5.0
 LEAD_INVALID = (0x00, 0xFE, 0xFF)
 VREL_WINDOW_S = 1.0
 DAS_4_HZ = 16.67
@@ -299,6 +306,24 @@ def lead_drel(byte7: int) -> float | None:
   if byte7 in LEAD_INVALID:
     return None
   return max(0.0, float(byte7) - LEAD_BIAS_M)
+
+
+def ram_hd_tracks_for_lead_two(tracks: dict, enabled: bool) -> dict:
+  """leadTwo must not see the synthetic DASM track. That target is leadOne."""
+  if not enabled:
+    return tracks
+  return {tid: track for tid, track in tracks.items() if tid != TRACK_ID}
+
+
+def ram_hd_drop_duplicate_lead_two(lead_one: dict, lead_two: dict) -> dict:
+  """Drop leadTwo when it is the same car as leadOne, or the synthetic radar track."""
+  if not lead_two.get("present"):
+    return lead_two
+  if lead_two.get("radarTrackId") == TRACK_ID:
+    return {"present": False}
+  if lead_one.get("present") and abs(float(lead_one["dRel"]) - float(lead_two["dRel"])) <= LEAD_TWO_SAME_M:
+    return {"present": False}
+  return lead_two
 
 
 def vrel_from_window(samples: deque[tuple[float, float]]) -> float:
