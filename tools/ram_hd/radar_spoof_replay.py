@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import sys
 from pathlib import Path
 
@@ -34,7 +35,8 @@ def _open_log(path: Path):
   raw = path.read_bytes()
   if path.suffix == ".zst" or raw[:4] == b"\x28\xb5\x2f\xfd":
     import zstandard
-    raw = zstandard.ZstdDecompressor().decompress(raw)
+    # Comma rlogs omit the zstd content size, so decompress() cannot size the output.
+    raw = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)).read()
   elif path.suffix == ".bz2" or raw[:3] == b"BZh":
     import bz2
     raw = bz2.decompress(raw)

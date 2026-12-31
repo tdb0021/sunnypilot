@@ -7,7 +7,7 @@ from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
 from opendbc.car.chrysler.ram_hd_radar_spoof import (
-  SpoofMemory, StockAccManager, mirror_frames, parse_das3, parse_das4, spoof_active,
+  SpoofMemory, StockAccManager, driver_button_pressed, mirror_frames, parse_das3, parse_das4, spoof_active,
 )
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
 from opendbc.car.carlog import carlog
@@ -129,9 +129,13 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
           if self.stock_acc_mgr.gave_up and not self.spoof_gave_up_logged:
             carlog.warning("Ram HD radar spoof: stopped trying to engage stock ACC this engagement")
             self.spoof_gave_up_logged = True
-      for i, real in enumerate(CS.cruise_button_frames):
-        # One pulse occupies the first mirrored frame of the cycle; later frames in the same cycle release.
-        frame_inject = inject if (inject and i == 0) else None
+      for real in CS.cruise_button_frames:
+        # Hold an injected pulse for 3 mirrored frames. Skip it while the driver is pressing
+        # any button: panda allows SET only when byte 0 is exactly that one button.
+        frame_inject = None
+        if inject and any(inject.values()) and not driver_button_pressed(real):
+          frame_inject = inject
+          self.stock_acc_mgr.consume_injected_frame()
         can_sends.append(chryslercan.create_cruise_buttons_mirror(
           self.packer, CS.cruise_btns, 2, real, cancel, frame_inject))
     elif (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
@@ -571,11 +575,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.frame % 2 == 0:
       if ramp:
         torque = self._limit_torque_rise(torque, CS.out.vEgo)
-      # While the spoof latch holds cruise main, keep ACC_AVAILABLE set so the ECM still follows us
-      # if the DASM drops its own ACC_AVAILABLE.
-      acc_available = CS.out.cruiseState.available if spoof_active(self.CP) else CS.stock_acc_available
       sends.append(chryslercan.create_das_3(self.packer, active, torque, decel, braking,
-                                            torque_max, fuel_shutoff, gr_max, acc_available))
+                                            torque_max, fuel_shutoff, gr_max, CS.stock_acc_available))
       sends.append(chryslercan.create_das_5(self.packer, CS.out.vEgo))
     # DAS_4 was ~17 Hz in the log. 10 Hz is enough for the set-speed display.
     if self.frame % 10 == 0:

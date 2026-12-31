@@ -133,7 +133,6 @@ class TestChryslerLongitudinal(unittest.TestCase):
     # without openpilot long. No hold, and ESP_1 ACC_Enabled (an echo of our own DAS_3)
     # must not keep it up. The panda exits MADS lateral on the same edge.
     packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
-    from opendbc.car.chrysler.ram_hd_radar_spoof import RADAR_SPOOF_ENABLED
     for alpha_long in (False, True):
       with self.subTest(alpha_long=alpha_long):
         CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=alpha_long)
@@ -146,11 +145,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
         state["available"] = 0
         for _ in range(60):
           CS = self._cruise_step(CI, packer, state)
-          # Radar spoof latches cruise main so a DASM main-off does not drop openpilot.
-          if alpha_long and RADAR_SPOOF_ENABLED:
-            self.assertTrue(CS.cruiseState.available)
-          else:
-            self.assertFalse(CS.cruiseState.available)
+          self.assertFalse(CS.cruiseState.available)
           self.assertFalse(CI.CS.stock_acc_available)
         state["available"] = 1
         CS = self._cruise_step(CI, packer, state)
@@ -1358,15 +1353,10 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = 1.0
     CC.actuators.longControlState = LongCtrlState.pid
 
-    from opendbc.car.chrysler.ram_hd_radar_spoof import RADAR_SPOOF_ENABLED
     for main_on, long_active in ((True, True), (False, True), (True, False), (False, False)):
       with self.subTest(main_on=main_on, long_active=long_active):
         CI.CS.stock_acc_available = main_on
-        if RADAR_SPOOF_ENABLED:
-          # Spoof latches cruise main so a DASM main-off does not clear ACC_AVAILABLE.
-          CI.CS.out.cruiseState.available = main_on
-        else:
-          CI.CS.out.cruiseState.available = not main_on  # must not be used for our ACC_AVAILABLE bit
+        CI.CS.out.cruiseState.available = not main_on  # must not be used for our ACC_AVAILABLE bit
         CC.longActive = long_active
         sig = self._das3(CI, CC)
         self.assertEqual(sig["ACC_AVAILABLE"], int(main_on))

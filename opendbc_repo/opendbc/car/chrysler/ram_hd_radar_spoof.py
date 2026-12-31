@@ -47,7 +47,7 @@ SPOOF_BUS2_ADDRS = {
 
 DBC_NAME = "chrysler_ram_hd_generated"
 LEAD_BIAS_M = 3.5
-LEAD_INVALID = (0xFE, 0xFF)
+LEAD_INVALID = (0x00, 0xFE, 0xFF)
 VREL_WINDOW_S = 1.0
 DAS_4_HZ = 16.67
 TRACK_ID = 1
@@ -60,6 +60,7 @@ SET_SPEED_PULSE_S = 0.5
 SET_SPEED_MARGIN_MPH = 5.0
 STOCK_GAP_INDEX = 3  # 4 bars, longest
 DT_CTRL = 0.01
+PULSE_FRAMES = 3  # real driver presses last 3-10 frames; ~60 ms at 50 Hz
 
 # Button bits in cruise-button byte 0 / byte 1, matching the DBC.
 BTN_ACCEL = 0x04
@@ -204,8 +205,24 @@ def parse_das4(dat: bytes | None) -> Das4State | None:
 class SpoofMemory:
   """One-frame delay state for ESP fields the DASM expects lagged."""
   prev_das3: Das3State | None = None
+  current_das3: Das3State | None = None
+  last_das3_raw: bytes | None = None
   last_brake_pressed_acc: bool = False
   last_esp1: bytes | None = None
+
+
+def note_das3(mem: SpoofMemory, das3: Das3State | None) -> None:
+  """Advance the one-frame delay only when a new DAS_3 frame arrives."""
+  if das3 is None:
+    return
+  if mem.last_das3_raw is None:
+    mem.last_das3_raw = das3.raw
+    mem.current_das3 = das3
+    return
+  if das3.raw != mem.last_das3_raw:
+    mem.prev_das3 = mem.current_das3
+    mem.current_das3 = das3
+    mem.last_das3_raw = das3.raw
 
 
 def stock_in_play(das3: Das3State | None) -> bool:
@@ -287,15 +304,14 @@ def mirror_frames(bus0_frames: list[tuple[int, bytes]], das3: Das3State | None,
   sends = []
   for addr, real in bus0_frames:
     sends.append((addr, patch_frame(addr, real, das3, mem), 2))
-  if das3 is not None:
-    mem.prev_das3 = das3
+  note_das3(mem, das3)
   return sends
 
 
 def lead_drel(byte7: int) -> float | None:
   if byte7 in LEAD_INVALID:
     return None
-  return float(byte7) - LEAD_BIAS_M
+  return max(0.0, float(byte7) - LEAD_BIAS_M)
 
 
 def vrel_from_window(samples: deque[tuple[float, float]]) -> float:
@@ -338,30 +354,38 @@ class StockAccManager:
   last_speed_t: float = -1e9
   gave_up: bool = False
   was_engaged: bool = False
-  pulse_release: bool = False
-  pending: dict = field(default_factory=dict)
+  hold_left: int = 0
+  hold: dict = field(default_factory=dict)
 
   def reset_engagement(self) -> None:
     self.tries = 0
     self.gave_up = False
     self.was_engaged = False
-    self.pending = {}
-    self.pulse_release = False
+    self.hold_left = 0
+    self.hold = {}
+
+  def consume_injected_frame(self) -> None:
+    if self.hold_left > 0:
+      self.hold_left -= 1
+      if self.hold_left == 0:
+        self.hold = {}
 
   def _rate_ok(self, now: float, last: float, period: float) -> bool:
     return (now - last) >= period - 1e-9
 
   def update(self, now: float, op_long_engaged: bool, main_on: bool, das4: Das4State | None,
              v_ego: float, op_set_speed: float) -> dict:
-    """Return button inject flags for this cycle: accel/decel/resume/dist_inc.
+    """Return button inject flags: accel/decel/resume/dist_inc.
 
-    A pulse is one pressed frame followed by a released frame. Rate limits apply
-    between pressed frames. Driver SET bits stay stripped by the mirror.
+    A pulse is held for PULSE_FRAMES mirrored frames (~60 ms). Rate limits apply
+    between pulse starts. Driver SET bits stay stripped by the mirror.
     """
     inject = {"accel": False, "decel": False, "resume": False, "dist_inc": False}
     if not op_long_engaged:
       self.reset_engagement()
       return inject
+    if self.hold_left > 0:
+      return dict(self.hold)
     if das4 is None:
       return inject
     if das4.acc_faulted:
@@ -379,10 +403,7 @@ class StockAccManager:
     if self.gave_up:
       return inject
 
-    if self.pulse_release:
-      self.pulse_release = False
-      return inject
-
+    started = None
     if (not das4.engaged) and main_on:
       if self.tries >= ENGAGE_MAX_TRIES:
         self.gave_up = True
@@ -392,26 +413,25 @@ class StockAccManager:
         inject["decel"] = True
         self.tries += 1
         self.last_engage_t = now
-        self.pulse_release = True
-        return inject
-
-    if das4.engaged and das4.gap_index != STOCK_GAP_INDEX:
+        started = inject
+    elif das4.engaged and das4.gap_index != STOCK_GAP_INDEX:
       if self._rate_ok(now, self.last_gap_t, GAP_PULSE_S):
         inject["dist_inc"] = True
         self.last_gap_t = now
-        self.pulse_release = True
-        return inject
-
-    if das4.engaged:
+        started = inject
+    elif das4.engaged:
       v_mph = v_ego * CV.MS_TO_MPH
       op_mph = op_set_speed * CV.MS_TO_MPH if op_set_speed > 0 else 0.0
       target = max(v_mph, op_mph) + SET_SPEED_MARGIN_MPH
       if das4.set_speed_mph + 0.5 < target and self._rate_ok(now, self.last_speed_t, SET_SPEED_PULSE_S):
         inject["accel"] = True
         self.last_speed_t = now
-        self.pulse_release = True
-        return inject
+        started = inject
 
+    if started is not None:
+      self.hold = dict(started)
+      self.hold_left = PULSE_FRAMES
+      return dict(started)
     return inject
 
 
@@ -435,13 +455,19 @@ def ram_hd_radar_blend_weight(radar_drel: float) -> float:
   return float(min(1.0, max(0.0, (radar_drel - RAM_HD_VISION_ENTER_M) / span)))
 
 
+BLEND_RATE_S = 0.5
+FUSE_DT = 0.05  # radard lead update period
+
+
 class RamHdLeadSelector:
   """Hysteresis for Ram HD radar vs vision. First sample uses the 22.9 m line."""
 
   def __init__(self):
     self.prefer_radar: bool | None = None
+    self.weight: float | None = None
 
   def update(self, radar_drel: float) -> bool:
+    was = self.prefer_radar
     if self.prefer_radar is None:
       self.prefer_radar = radar_drel >= RAM_HD_RADAR_PREFER_M
     elif self.prefer_radar:
@@ -449,18 +475,34 @@ class RamHdLeadSelector:
         self.prefer_radar = False
     elif radar_drel > RAM_HD_RADAR_ENTER_M:
       self.prefer_radar = True
+    if self.prefer_radar and not was:
+      self.weight = 0.0
+    if not self.prefer_radar:
+      self.weight = 0.0
     return bool(self.prefer_radar)
+
+  def step_weight(self, target: float, dt: float = FUSE_DT) -> float:
+    if self.weight is None:
+      self.weight = 0.0
+    max_step = max(dt, 0.0) / BLEND_RATE_S
+    self.weight += max(-max_step, min(max_step, target - self.weight))
+    self.weight = float(min(1.0, max(0.0, self.weight)))
+    return self.weight
 
   def reset(self) -> None:
     self.prefer_radar = None
+    self.weight = None
 
 
-def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLeadSelector) -> dict:
+def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLeadSelector,
+                    dt: float = FUSE_DT) -> dict:
   """Pick leadOne for Ram HD.
 
   No radar track: vision (or empty). No vision lead: radar alone.
-  Both present: blend dRel across 21.3-24.5 m. Outside that band the far source owns dRel.
-  When the ranges agree within 5 m, keep radar dRel and take vRel / aLeadK from vision.
+  Closer than the vision zone (not prefer_radar): vision unchanged.
+  prefer_radar and ranges agree within 5 m: dRel blended with a weight that
+  rate-limits over 0.5 s; vRel / vLead / vLeadK / aLeadK / yRel from vision.
+  Not agree: never blend; radar if prefer_radar else vision.
   """
   if radar is None:
     selector.reset()
@@ -474,37 +516,39 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
   radar_d = float(radar["dRel"])
   vision_d = float(vision["dRel"])
   prefer_radar = selector.update(radar_d)
-  weight = ram_hd_radar_blend_weight(radar_d)
-  blended = (1.0 - weight) * vision_d + weight * radar_d
-  agree = abs(radar_d - vision_d) <= RAM_HD_RANGE_AGREE_M
+  if not prefer_radar:
+    return dict(vision)
 
-  if agree:
-    # Radar range is the better distance once bias is removed. Radar vRel is noisy
-    # (1 m quantization, 16.67 Hz), so closing speed and lead accel stay on vision.
+  agree = abs(radar_d - vision_d) <= RAM_HD_RANGE_AGREE_M
+  if not agree:
     out = dict(radar)
-    out["dRel"] = radar_d
-    out["vRel"] = float(vision["vRel"])
-    out["vLead"] = float(vision["vLead"])
-    out["vLeadK"] = float(vision["vLeadK"])
-    out["aLeadK"] = float(vision["aLeadK"])
-    out["aLeadTau"] = float(vision.get("aLeadTau", radar.get("aLeadTau", 0.3)))
-    out["yRel"] = float(vision["yRel"])
-    out["modelProb"] = float(vision.get("modelProb", RAM_HD_RADAR_MODEL_PROB))
     out["present"] = True
     out["radar"] = True
     return out
 
-  src = dict(radar if prefer_radar else vision)
-  src["dRel"] = blended
-  src["present"] = True
-  if prefer_radar:
-    src["radar"] = True
-    src["radarTrackId"] = radar.get("radarTrackId", TRACK_ID)
-    src["modelProb"] = float(radar.get("modelProb", RAM_HD_RADAR_MODEL_PROB))
-  else:
-    src["radar"] = False
-    src["radarTrackId"] = -1
-  return src
+  # Radar range is the better distance once bias is removed. Radar vRel is noisy
+  # (1 m quantization, 16.67 Hz), so closing speed and lead accel stay on vision.
+  weight = selector.step_weight(ram_hd_radar_blend_weight(radar_d), dt)
+  out = dict(radar)
+  out["dRel"] = (1.0 - weight) * vision_d + weight * radar_d
+  out["vRel"] = float(vision["vRel"])
+  out["vLead"] = float(vision["vLead"])
+  out["vLeadK"] = float(vision["vLeadK"])
+  out["aLeadK"] = float(vision["aLeadK"])
+  out["aLeadTau"] = float(vision.get("aLeadTau", radar.get("aLeadTau", 0.3)))
+  out["yRel"] = float(vision["yRel"])
+  out["modelProb"] = float(vision.get("modelProb", RAM_HD_RADAR_MODEL_PROB))
+  out["present"] = True
+  out["radar"] = True
+  return out
+
+
+def driver_button_pressed(real: dict) -> bool:
+  """True if the real wheel-button frame has any driver button down."""
+  return any(real.get(sig) for sig in (
+    "ACC_Cancel", "ACC_Distance_Dec", "ACC_Accel", "ACC_Decel", "ACC_Resume",
+    "Cruise_OnOff", "ACC_OnOff", "ACC_Distance_Inc",
+  ))
 
 
 def apply_inject(real: dict, inject: dict) -> dict:

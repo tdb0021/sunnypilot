@@ -1,8 +1,7 @@
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.chrysler.chryslercan import CRUISE_BUTTON_SIGNALS
-from opendbc.car.chrysler.ram_hd_radar_spoof import spoof_active
-from opendbc.car.chrysler.values import CUSW_CARS, DBC, STEER_THRESHOLD, RAM_CARS, RAM_HD, ChryslerFlags
+from opendbc.car.chrysler.values import CUSW_CARS, DBC, STEER_THRESHOLD, RAM_CARS, ChryslerFlags
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 
@@ -39,10 +38,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.spoof_bus0_frames = []
     self.spoof_das3_dat = None
     self.spoof_das4_dat = None
-    # Latched cruise main while the spoof is running. DASM ACC_AVAILABLE can drop without
-    # the driver turning main off; cruiseState.available must not follow that edge.
-    self.spoof_main_latched = False
-    self.prev_acc_onoff = 0
     # Latest raw bus-0 STEERING_LEVERS (0x318). The DBC only names TURN_SIGNALS and
     # HIGH_BEAM_PRESSED, so bytes 1-7 have to be copied from the live frame.
     self.steering_levers_dat = None
@@ -119,22 +114,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # That frame is not what the powertrain follows while we transmit DAS_3.
     # Reporting it as enabled makes selfdrived cancel and raise cruiseMismatch.
     ret.cruiseState.enabled = False if self.CP.openpilotLongitudinalControl else self.stock_acc_active
-    # Default: raw DASM ACC_AVAILABLE. ESP_1 ACC_Enabled is an echo of DAS_3 (ours on bus 0
-    # while openpilot long is on), so it is not an independent main switch.
     ret.cruiseState.available = self.stock_acc_available
-    if spoof_active(self.CP) and self.CP.carFingerprint in RAM_HD:
-      # Driver ACC_OnOff / Cruise_OnOff is the real main toggle. A DASM main-off while the
-      # spoof is active must not clear cruiseState.available (MADS and DAS_3 ACC_AVAILABLE).
-      btn = cp.vl[self.cruise_btns]
-      onoff = int(btn["ACC_OnOff"] or btn["Cruise_OnOff"])
-      driver_main_press = onoff and not self.prev_acc_onoff
-      self.prev_acc_onoff = onoff
-      if driver_main_press and self.spoof_main_latched:
-        self.spoof_main_latched = False
-      elif self.stock_acc_available:
-        self.spoof_main_latched = True
-      if self.spoof_main_latched:
-        ret.cruiseState.available = True
     ret.cruiseState.speed = cp_cruise.vl["DAS_4"]["ACC_SET_SPEED_KPH"] * CV.KPH_TO_MS
     ret.cruiseState.nonAdaptive = cp_cruise.vl["DAS_4"]["ACC_STATE"] in (1, 2)  # 1 NormalCCOn and 2 NormalCCSet
     ret.cruiseState.standstill = cp_cruise.vl["DAS_3"]["ACC_STANDSTILL"] == 1

@@ -177,8 +177,10 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertEqual(list(dropped.points), [])
 
   def test_lead_drel_and_regression(self):
+    self.assertIsNone(lead_drel(0x00))
     self.assertIsNone(lead_drel(0xFE))
     self.assertIsNone(lead_drel(0xFF))
+    self.assertAlmostEqual(lead_drel(3), 0.0)
     self.assertAlmostEqual(lead_drel(40), 36.5)
     samples = deque((i * 0.06, 50.0 - i) for i in range(10))
     self.assertAlmostEqual(vrel_from_window(samples), -1.0 / 0.06, places=5)
@@ -202,18 +204,27 @@ class TestStockAccManager(unittest.TestCase):
     mgr = StockAccManager()
     das4 = self._das4(state=3)
     pulses = []
+    held = 0
     t = 0.0
+    prev = False
     for _ in range(40):
       inj = mgr.update(t, True, True, das4, 20.0, 20.0)
       if inj["decel"]:
-        pulses.append(t)
+        held += 1
+        mgr.consume_injected_frame()
+        if not prev:
+          pulses.append(t)
+      prev = bool(inj["decel"])
       t += 0.02
+    self.assertGreaterEqual(held, 3)
     self.assertGreaterEqual(len(pulses), 1)
     for a, b in zip(pulses, pulses[1:], strict=False):
       self.assertGreaterEqual(b - a, 2.0 - 1e-6)
     # keep going until give up
     while not mgr.gave_up and t < 40:
-      mgr.update(t, True, True, das4, 20.0, 20.0)
+      inj = mgr.update(t, True, True, das4, 20.0, 20.0)
+      if inj["decel"]:
+        mgr.consume_injected_frame()
       t += 0.02
     self.assertTrue(mgr.gave_up)
     self.assertEqual(mgr.tries, 8)
@@ -227,9 +238,10 @@ class TestStockAccManager(unittest.TestCase):
   def test_gap_and_setspeed_pulses_when_engaged(self):
     mgr = StockAccManager()
     engaged = self._das4(state=4, gap=0, speed=40)
-    inj = mgr.update(0.0, True, True, engaged, 20.0, 20.0)
-    self.assertTrue(inj["dist_inc"])
-    # release frame
+    for _ in range(3):
+      inj = mgr.update(0.0, True, True, engaged, 20.0, 20.0)
+      self.assertTrue(inj["dist_inc"])
+      mgr.consume_injected_frame()
     inj = mgr.update(0.02, True, True, engaged, 20.0, 20.0)
     self.assertFalse(any(inj.values()))
     # after gap is 3, raise set speed
@@ -302,40 +314,106 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertFalse(out["radar"])
     self.assertAlmostEqual(out["dRel"], 8.0)
     self.assertAlmostEqual(out["vRel"], -0.5)
-    # blend band, disagree: dRel between the two
+    # disagreeing targets are never blended
     sel.reset()
-    band_radar = _lead(23.0, v_rel=-2.0, radar=True)
+    band_radar = _lead(30.0, v_rel=-2.0, radar=True)
     band_vision = _lead(10.0, v_rel=-0.2)
     out = ram_hd_fuse_lead(band_vision, band_radar, sel)
-    self.assertGreater(out["dRel"], 10.0)
-    self.assertLess(out["dRel"], 23.0)
+    self.assertTrue(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 30.0)
 
-  def test_agree_uses_radar_drel_and_vision_kinematics(self):
+  def test_close_agree_returns_vision_unchanged(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    sel = RamHdLeadSelector()
+    radar = _lead(15.0, v_rel=-4.0, radar=True)
+    vision = _lead(14.0, v_rel=-0.5, a_lead=-0.3)
+    out = ram_hd_fuse_lead(vision, radar, sel)
+    self.assertFalse(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 14.0)
+    self.assertAlmostEqual(out["vRel"], -0.5)
+    self.assertAlmostEqual(out["yRel"], vision["yRel"])
+
+  def test_agree_far_blends_drel_and_uses_vision_kinematics(self):
     from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
     sel = RamHdLeadSelector()
     radar = _lead(30.0, v_rel=-5.0, a_lead=1.5, radar=True)
     vision = _lead(28.0, v_rel=-1.1, a_lead=-0.4)
-    out = ram_hd_fuse_lead(vision, radar, sel)
-    self.assertAlmostEqual(out["dRel"], 30.0)
-    self.assertAlmostEqual(out["vRel"], -1.1)
-    self.assertAlmostEqual(out["aLeadK"], -0.4)
-    self.assertTrue(out["radar"])
+    prev = None
+    last = None
+    for _ in range(12):
+      last = ram_hd_fuse_lead(vision, radar, sel, dt=0.05)
+      if prev is not None:
+        self.assertLessEqual(abs(last["dRel"] - prev), abs(30.0 - 28.0) + 1e-6)
+      prev = last["dRel"]
+    self.assertAlmostEqual(last["dRel"], 30.0, places=3)
+    self.assertAlmostEqual(last["vRel"], -1.1)
+    self.assertAlmostEqual(last["aLeadK"], -0.4)
+    self.assertTrue(last["radar"])
 
   def test_hysteresis_does_not_flip_inside_the_band(self):
     from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
     sel = RamHdLeadSelector()
     vision = _lead(12.0, v_rel=-0.3)
-    # start far: radar mode
+    # start far: radar mode. 40 vs 12 disagree, so radar is returned unblended.
     ram_hd_fuse_lead(vision, _lead(40.0, radar=True), sel)
     self.assertTrue(sel.prefer_radar)
     # drop into the band but stay above 21.3: still radar mode
     out = ram_hd_fuse_lead(vision, _lead(22.0, radar=True), sel)
     self.assertTrue(sel.prefer_radar)
     self.assertTrue(out["radar"])
-    # cross below 21.3: vision mode
+    self.assertAlmostEqual(out["dRel"], 22.0)
+    # cross below 21.3: vision unchanged
     out = ram_hd_fuse_lead(vision, _lead(21.0, radar=True), sel)
     self.assertFalse(sel.prefer_radar)
     self.assertFalse(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 12.0)
+
+  def test_driver_main_off_follows_das3_without_latch(self):
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x23A] = 8
+    CP = CarInterface.get_params(CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release=False, docs=False)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    ctr = 0
+
+    def step(available, onoff=0):
+      nonlocal ctr
+      ctr = (ctr + 1) & 0xF
+      das = packer.make_can_msg("DAS_3", 2, {"ACC_AVAILABLE": int(available), "COUNTER": ctr})
+      btn = packer.make_can_msg(CI.CS.cruise_btns, 0, {"ACC_OnOff": int(onoff), "COUNTER": ctr})
+      CS, _ = CI.update([(0, [das, btn])])
+      return CS
+
+    CS = step(1)
+    self.assertTrue(CS.cruiseState.available)
+    # Driver main-off press must not keep available up, and must not re-latch.
+    CS = step(1, onoff=1)
+    self.assertTrue(CS.cruiseState.available)
+    CS = step(0, onoff=0)
+    self.assertFalse(CS.cruiseState.available)
+    self.assertFalse(CI.CS.stock_acc_available)
+    self.assertFalse(hasattr(CI.CS, "spoof_main_latched") and CI.CS.spoof_main_latched)
+
+  def test_prev_das3_advances_only_on_new_frame(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import SpoofMemory, mirror_frames, parse_das3
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    _, a, _ = packer.make_can_msg("DAS_3", 2, {"ACC_ACTIVE": 1, "ACC_AVAILABLE": 1, "COUNTER": 1})
+    _, b, _ = packer.make_can_msg("DAS_3", 2, {"ACC_ACTIVE": 1, "ACC_AVAILABLE": 1, "COUNTER": 2})
+    mem = SpoofMemory()
+    mirror_frames([], parse_das3(a), mem)
+    self.assertIsNone(mem.prev_das3)
+    mirror_frames([], parse_das3(a), mem)
+    self.assertIsNone(mem.prev_das3)
+    mirror_frames([], parse_das3(b), mem)
+    self.assertEqual(mem.prev_das3.raw, a)
+
+  def test_skip_inject_while_driver_button_pressed(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import driver_button_pressed
+    self.assertFalse(driver_button_pressed({"ACC_Cancel": 0, "ACC_OnOff": 0}))
+    self.assertTrue(driver_button_pressed({"ACC_Distance_Inc": 1}))
+    self.assertTrue(driver_button_pressed({"ACC_OnOff": 1}))
 
   def test_radard_fallback_source_is_ram_hd_gated(self):
     src = (Path(__file__).resolve().parents[5] / "openpilot/selfdrive/controls/radard.py").read_text()
