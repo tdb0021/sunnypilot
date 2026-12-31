@@ -205,24 +205,8 @@ def parse_das4(dat: bytes | None) -> Das4State | None:
 class SpoofMemory:
   """One-frame delay state for ESP fields the DASM expects lagged."""
   prev_das3: Das3State | None = None
-  current_das3: Das3State | None = None
-  last_das3_raw: bytes | None = None
   last_brake_pressed_acc: bool = False
   last_esp1: bytes | None = None
-
-
-def note_das3(mem: SpoofMemory, das3: Das3State | None) -> None:
-  """Advance the one-frame delay only when a new DAS_3 frame arrives."""
-  if das3 is None:
-    return
-  if mem.last_das3_raw is None:
-    mem.last_das3_raw = das3.raw
-    mem.current_das3 = das3
-    return
-  if das3.raw != mem.last_das3_raw:
-    mem.prev_das3 = mem.current_das3
-    mem.current_das3 = das3
-    mem.last_das3_raw = das3.raw
 
 
 def stock_in_play(das3: Das3State | None) -> bool:
@@ -304,7 +288,10 @@ def mirror_frames(bus0_frames: list[tuple[int, bytes]], das3: Das3State | None,
   sends = []
   for addr, real in bus0_frames:
     sends.append((addr, patch_frame(addr, real, das3, mem), 2))
-  note_das3(mem, das3)
+  # Record this cycle's DAS_3 after the copies go out, so the next 100 Hz cycle
+  # sees it as the one-frame delay. Holding prev until the next DAS_3 adds ~20 ms.
+  if das3 is not None:
+    mem.prev_das3 = das3
   return sends
 
 
@@ -370,6 +357,11 @@ class StockAccManager:
       if self.hold_left == 0:
         self.hold = {}
 
+  def discard_pulse(self) -> None:
+    """Drop a held or deferred pulse. Do not resume it after cancel, main-off, or disengage."""
+    self.hold_left = 0
+    self.hold = {}
+
   def _rate_ok(self, now: float, last: float, period: float) -> bool:
     return (now - last) >= period - 1e-9
 
@@ -381,8 +373,10 @@ class StockAccManager:
     between pulse starts. Driver SET bits stay stripped by the mirror.
     """
     inject = {"accel": False, "decel": False, "resume": False, "dist_inc": False}
-    if not op_long_engaged:
-      self.reset_engagement()
+    if not op_long_engaged or not main_on:
+      self.discard_pulse()
+      if not op_long_engaged:
+        self.reset_engagement()
       return inject
     if self.hold_left > 0:
       return dict(self.hold)

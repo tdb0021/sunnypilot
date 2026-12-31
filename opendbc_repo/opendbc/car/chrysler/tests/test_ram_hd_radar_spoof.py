@@ -255,6 +255,37 @@ class TestStockAccManager(unittest.TestCase):
     inj = mgr.update(0.0, False, True, self._das4(), 20.0, 20.0)
     self.assertFalse(any(inj.values()))
 
+  def test_two_frames_do_not_extend_a_three_frame_pulse(self):
+    mgr = StockAccManager()
+    das4 = self._das4(state=3)
+    injected = 0
+    # Two mirrored frames per 100 Hz cycle, four cycles: a 3-frame pulse must stop at 3.
+    for cycle in range(4):
+      inj = mgr.update(cycle * 0.01, True, True, das4, 20.0, 20.0)
+      for _ in range(2):
+        if inj and any(inj.values()) and mgr.hold_left > 0:
+          injected += 1
+          mgr.consume_injected_frame()
+    self.assertEqual(injected, 3)
+    self.assertEqual(mgr.hold_left, 0)
+
+  def test_discard_pulse_on_cancel_main_off_and_disengage(self):
+    mgr = StockAccManager()
+    das4 = self._das4(state=3)
+    mgr.update(0.0, True, True, das4, 20.0, 20.0)
+    self.assertEqual(mgr.hold_left, 3)
+    mgr.discard_pulse()
+    self.assertEqual(mgr.hold_left, 0)
+    self.assertFalse(any(mgr.update(0.02, True, True, das4, 20.0, 20.0).values()) and mgr.hold_left > 0)
+    mgr.update(3.0, True, True, das4, 20.0, 20.0)
+    self.assertGreater(mgr.hold_left, 0)
+    inj = mgr.update(3.02, True, False, das4, 20.0, 20.0)
+    self.assertEqual(mgr.hold_left, 0)
+    self.assertFalse(any(inj.values()))
+    mgr.update(6.0, True, True, das4, 20.0, 20.0)
+    mgr.update(6.02, False, True, das4, 20.0, 20.0)
+    self.assertEqual(mgr.hold_left, 0)
+
 
 def _lead(d_rel, v_rel=-1.0, a_lead=0.0, radar=False, prob=0.9):
   return {
@@ -396,24 +427,80 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertFalse(CI.CS.stock_acc_available)
     self.assertFalse(hasattr(CI.CS, "spoof_main_latched") and CI.CS.spoof_main_latched)
 
-  def test_prev_das3_advances_only_on_new_frame(self):
-    from opendbc.car.chrysler.ram_hd_radar_spoof import SpoofMemory, mirror_frames, parse_das3
+  def test_esp2_delayed_fields_follow_previous_control_cycle(self):
+    # ca79fbc57 timing: ESP_2 is patched from the DAS_3 stored at the end of the previous
+    # 100 Hz cycle, so delayed bits catch up on the next cycle (~10 ms), not the next DAS_3.
     packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
-    _, a, _ = packer.make_can_msg("DAS_3", 2, {"ACC_ACTIVE": 1, "ACC_AVAILABLE": 1, "COUNTER": 1})
-    _, b, _ = packer.make_can_msg("DAS_3", 2, {"ACC_ACTIVE": 1, "ACC_AVAILABLE": 1, "COUNTER": 2})
+    _, idle, _ = packer.make_can_msg("DAS_3", 2, {
+      "ACC_ACTIVE": 0, "ACC_AVAILABLE": 1, "ENGINE_TORQUE_REQUEST_MAX": 0, "ACC_DECEL_REQ": 0, "COUNTER": 1,
+    })
+    _, braking, _ = packer.make_can_msg("DAS_3", 2, {
+      "ACC_ACTIVE": 1, "ACC_AVAILABLE": 1, "ENGINE_TORQUE_REQUEST_MAX": 1,
+      "ACC_DECEL_REQ": 1, "ACC_DECEL": -1.0, "COUNTER": 2,
+    })
+    _, esp2, _ = packer.make_can_msg("ESP_2", 0, {"COUNTER": 3})
     mem = SpoofMemory()
-    mirror_frames([], parse_das3(a), mem)
-    self.assertIsNone(mem.prev_das3)
-    mirror_frames([], parse_das3(a), mem)
-    self.assertIsNone(mem.prev_das3)
-    mirror_frames([], parse_das3(b), mem)
-    self.assertEqual(mem.prev_das3.raw, a)
+    first = mirror_frames([(ESP_2_ADDR, esp2)], parse_das3(idle), mem)
+    self.assertEqual(get_raw(first[0][1], "ESP_2", "ACC_TORQUE_REQ_MAX"), 0)
+    self.assertEqual(mem.prev_das3.raw, idle)
+    # New DAS_3 arrives this cycle: delayed fields still show the previous cycle's DAS_3.
+    second = mirror_frames([(ESP_2_ADDR, esp2)], parse_das3(braking), mem)
+    self.assertEqual(get_raw(second[0][1], "ESP_2", "ACC_TORQUE_REQ_MAX"), 0)
+    self.assertEqual(get_raw(second[0][1], "ESP_2", "DAS_REQ_ACTIVE"), 0)
+    self.assertEqual(mem.prev_das3.raw, braking)
+    # Next control cycle, same DAS_3: delayed fields have caught up.
+    third = mirror_frames([(ESP_2_ADDR, esp2)], parse_das3(braking), mem)
+    self.assertEqual(get_raw(third[0][1], "ESP_2", "ACC_TORQUE_REQ_MAX"), 1)
+    self.assertEqual(get_raw(third[0][1], "ESP_2", "DAS_REQ_ACTIVE"), 1)
 
   def test_skip_inject_while_driver_button_pressed(self):
     from opendbc.car.chrysler.ram_hd_radar_spoof import driver_button_pressed
     self.assertFalse(driver_button_pressed({"ACC_Cancel": 0, "ACC_OnOff": 0}))
     self.assertTrue(driver_button_pressed({"ACC_Distance_Inc": 1}))
     self.assertTrue(driver_button_pressed({"ACC_OnOff": 1}))
+
+  def test_controller_discards_pulse_on_cancel_and_does_not_resume(self):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x23A] = 8
+    CP = CarInterface.get_params(CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release=False, docs=False)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    # Main on, stock not engaged, so the manager wants a SET pulse.
+    _, das4, _ = packer.make_can_msg("DAS_4", 2, {
+      "ACC_STATE": 3, "ACC_DISTANCE_CONFIG_2": 1, "ACC_SET_SPEED_MPH": 50,
+      "FCW_BRAKE_DISABLED": 1, "ACC_HUD_MODE": 1,
+    })
+    CI.CS.spoof_das4_dat = das4
+    CI.CS.stock_acc_available = True
+    CI.CS.out.cruiseState.available = True
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+
+    def buttons(counter, cancel=False):
+      CI.update([(0, [
+        packer.make_can_msg("DAS_3", 2, {"ACC_AVAILABLE": 1, "COUNTER": counter}),
+        packer.make_can_msg("CRUISE_BUTTONS", 0, {"COUNTER": counter}),
+      ])])
+      CI.CS.spoof_das4_dat = das4
+      CI.CS.out.cruiseState.available = True
+      CC.cruiseControl.cancel = cancel
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      return [msg for msg in sends if msg[0] == 0x23A]
+
+    buttons(1)
+    first = buttons(2)
+    self.assertEqual(len(first), 1)
+    self.assertEqual(first[0][1][0] & 0x08, 0x08)
+    self.assertGreater(CI.CC.stock_acc_mgr.hold_left, 0)
+    cancelled = buttons(3, cancel=True)
+    self.assertEqual(cancelled[0][1][0] & 0x08, 0)
+    self.assertEqual(CI.CC.stock_acc_mgr.hold_left, 0)
+    resumed = buttons(4, cancel=False)
+    self.assertEqual(resumed[0][1][0] & 0x08, 0)
+    self.assertEqual(CI.CC.stock_acc_mgr.hold_left, 0)
 
   def test_radard_fallback_source_is_ram_hd_gated(self):
     src = (Path(__file__).resolve().parents[5] / "openpilot/selfdrive/controls/radard.py").read_text()

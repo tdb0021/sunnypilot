@@ -116,10 +116,12 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       cancel = CC.cruiseControl.cancel or (CS.stock_acc_active and not spoof)
       inject = None
       if spoof:
+        if CC.cruiseControl.cancel or not CS.out.cruiseState.available:
+          self.stock_acc_mgr.discard_pulse()
         if not (CC.enabled and CC.longActive):
           self.stock_acc_mgr.reset_engagement()
           self.spoof_gave_up_logged = False
-        elif CS.cruise_button_frames:
+        elif CS.cruise_button_frames and not CC.cruiseControl.cancel:
           now = self.frame * DT_CTRL
           das4 = parse_das4(getattr(CS, "spoof_das4_dat", None))
           inject = self.stock_acc_mgr.update(
@@ -130,10 +132,12 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
             carlog.warning("Ram HD radar spoof: stopped trying to engage stock ACC this engagement")
             self.spoof_gave_up_logged = True
       for real in CS.cruise_button_frames:
-        # Hold an injected pulse for 3 mirrored frames. Skip it while the driver is pressing
-        # any button: panda allows SET only when byte 0 is exactly that one button.
+        # Hold an injected pulse for 3 mirrored frames. A driver press or cancel drops the
+        # rest of the pulse instead of resuming it after release.
         frame_inject = None
-        if inject and any(inject.values()) and not driver_button_pressed(real):
+        if CC.cruiseControl.cancel or driver_button_pressed(real):
+          self.stock_acc_mgr.discard_pulse()
+        elif (inject and any(inject.values()) and self.stock_acc_mgr.hold_left > 0):
           frame_inject = inject
           self.stock_acc_mgr.consume_injected_frame()
         can_sends.append(chryslercan.create_cruise_buttons_mirror(
