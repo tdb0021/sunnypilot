@@ -6,7 +6,11 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
 from opendbc.car.chrysler.ram_hd_blinker import RamHdAutoBlinker
+from opendbc.car.chrysler.ram_hd_radar_spoof import (
+  SpoofMemory, StockAccManager, mirror_frames, parse_das3, parse_das4, spoof_active,
+)
 from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
+from opendbc.car.carlog import carlog
 from opendbc.car.chrysler.wp_board import board_compatible, in_forward_shifter, spoof_requested
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
@@ -54,6 +58,10 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.lat_sat_dir = 0
     # Auto-confirmed lane change: two single-frame 0x318 left pulses.
     self.ram_hd_auto_blinker = RamHdAutoBlinker()
+    # Radar spoof: 1:1 ESP/ECM copies to bus 2, plus stock-ACC engage / gap / set-speed pulses.
+    self.spoof_mem = SpoofMemory()
+    self.stock_acc_mgr = StockAccManager()
+    self.spoof_gave_up_logged = False
 
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
@@ -101,12 +109,31 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     # cruise buttons
     if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in RAM_HD:
       # The panda does not forward the wheel buttons to the stock ACC module (DASM, bus 2) in this mode.
-      # Re-send every real frame with SET cleared, so Set+/Set-/Resume cannot engage stock ACC. Cancel,
-      # on/off and distance pass. Stock ACC that is still active (for example left over from before
-      # openpilot started) is canceled in the same frame, with the real counter.
-      cancel = CC.cruiseControl.cancel or CS.stock_acc_active
-      for real in CS.cruise_button_frames:
-        can_sends.append(chryslercan.create_cruise_buttons_mirror(self.packer, CS.cruise_btns, 2, real, cancel))
+      # Re-send every real frame with SET cleared, so the driver's Set+/Set-/Resume cannot engage stock
+      # ACC. Cancel, on/off and distance pass. Radar spoof may put a single SET/ACCEL/distance pulse
+      # back on a copy so stock ACC can run for DAS_4 lead distance. Nothing here is sent on bus 0.
+      spoof = spoof_active(self.CP)
+      cancel = CC.cruiseControl.cancel or (CS.stock_acc_active and not spoof)
+      inject = None
+      if spoof:
+        if not (CC.enabled and CC.longActive):
+          self.stock_acc_mgr.reset_engagement()
+          self.spoof_gave_up_logged = False
+        elif CS.cruise_button_frames:
+          now = self.frame * DT_CTRL
+          das4 = parse_das4(getattr(CS, "spoof_das4_dat", None))
+          inject = self.stock_acc_mgr.update(
+            now, True, bool(CS.out.cruiseState.available),
+            das4, CS.out.vEgo, float(CC.hudControl.setSpeed),
+          )
+          if self.stock_acc_mgr.gave_up and not self.spoof_gave_up_logged:
+            carlog.warning("Ram HD radar spoof: stopped trying to engage stock ACC this engagement")
+            self.spoof_gave_up_logged = True
+      for i, real in enumerate(CS.cruise_button_frames):
+        # One pulse occupies the first mirrored frame of the cycle; later frames in the same cycle release.
+        frame_inject = inject if (inject and i == 0) else None
+        can_sends.append(chryslercan.create_cruise_buttons_mirror(
+          self.packer, CS.cruise_btns, 2, real, cancel, frame_inject))
     elif (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
       das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
 
@@ -181,6 +208,12 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       can_sends.extend(self._long_control_messages(CC, CC_SP, CS))
 
     can_sends.extend(self._ram_hd_auto_blinker(CC, CS, now_nanos))
+
+    # Radar spoof copies: always in Ram HD long, including disengaged, 1:1 with received bus-0 frames.
+    # Stall risk: if this loop stops, the DASM loses ESP/ECM because panda no longer forwards them.
+    if spoof_active(self.CP):
+      das3 = parse_das3(getattr(CS, "spoof_das3_dat", None))
+      can_sends.extend(mirror_frames(getattr(CS, "spoof_bus0_frames", []), das3, self.spoof_mem))
 
     self.frame += 1
 
@@ -538,8 +571,11 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     if self.frame % 2 == 0:
       if ramp:
         torque = self._limit_torque_rise(torque, CS.out.vEgo)
+      # While the spoof latch holds cruise main, keep ACC_AVAILABLE set so the ECM still follows us
+      # if the DASM drops its own ACC_AVAILABLE.
+      acc_available = CS.out.cruiseState.available if spoof_active(self.CP) else CS.stock_acc_available
       sends.append(chryslercan.create_das_3(self.packer, active, torque, decel, braking,
-                                            torque_max, fuel_shutoff, gr_max, CS.stock_acc_available))
+                                            torque_max, fuel_shutoff, gr_max, acc_available))
       sends.append(chryslercan.create_das_5(self.packer, CS.out.vEgo))
     # DAS_4 was ~17 Hz in the log. 10 Hz is enough for the set-speed display.
     if self.frame % 10 == 0:

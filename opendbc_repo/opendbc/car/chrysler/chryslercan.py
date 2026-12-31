@@ -208,7 +208,7 @@ CRUISE_BUTTON_SIGNALS = ("ACC_Cancel", "ACC_Distance_Dec", "ACC_Accel", "ACC_Dec
 CRUISE_BUTTON_SET_SIGNALS = ("ACC_Accel", "ACC_Decel", "ACC_Resume")
 
 
-def create_cruise_buttons_mirror(packer, cruise_msg, bus, real, cancel=False):
+def create_cruise_buttons_mirror(packer, cruise_msg, bus, real, cancel=False, inject=None):
   """Copy of a real wheel-button frame for the stock ACC module, with SET cleared (Ram HD long).
 
   The panda does not forward the wheel buttons to the stock module in this mode. `real` holds the
@@ -216,12 +216,24 @@ def create_cruise_buttons_mirror(packer, cruise_msg, bus, real, cancel=False):
   COUNTER, so the stock module sees the same counter sequence as the wheel module sends, and the
   checksum is computed over the copied bytes. ACC_Accel, ACC_Decel and ACC_Resume are cleared;
   ACC_Cancel is set when `cancel` is true (or already was). Every other bit is copied as is.
+
+  `inject` may put a single SET / distance pulse back on this copy (radar spoof stock-ACC
+  management). Driver SET bits stay cleared unless inject asks for that pulse.
   """
   values = {sig: real[sig] for sig in CRUISE_BUTTON_SIGNALS}
   for sig in CRUISE_BUTTON_SET_SIGNALS:
     values[sig] = 0
   if cancel:
     values["ACC_Cancel"] = 1
+  if inject:
+    if inject.get("accel"):
+      values["ACC_Accel"] = 1
+    if inject.get("decel"):
+      values["ACC_Decel"] = 1
+    if inject.get("resume"):
+      values["ACC_Resume"] = 1
+    if inject.get("dist_inc"):
+      values["ACC_Distance_Inc"] = 1
   return packer.make_can_msg(cruise_msg, bus, values)
 
 

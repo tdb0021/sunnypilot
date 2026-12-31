@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+import unittest
+from collections import deque
+from pathlib import Path
+
+from opendbc.can.packer import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.chrysler.chryslercan import chrysler_checksum
+from opendbc.car.chrysler.interface import CarInterface
+from opendbc.car.chrysler.radar_interface import RadarInterface
+from opendbc.car.chrysler.ram_hd_radar_spoof import (
+  ECM_2_ADDR, ESP_1_ADDR, ESP_2_ADDR, ESP_8_ADDR, LEAD_BIAS_M, RADAR_SPOOF_ENABLED,
+  SPOOF_GAS_OVERRIDE, TRACK_ID, LeadFilter, SpoofMemory, StockAccManager,
+  get_phys, get_raw, lead_drel, mirror_frames, parse_das3, parse_das4, patch_frame,
+  vrel_from_window,
+)
+from opendbc.car.chrysler.values import CAR, DBC
+
+
+def _crc_ok(addr, dat):
+  return dat[-1] == chrysler_checksum(addr, None, bytearray(dat))
+
+
+def _params(alpha_long=True):
+  fingerprint = gen_empty_fingerprint()
+  CP = CarInterface.get_params(CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=alpha_long, is_release=False, docs=False)
+  CP_SP = CarInterface.get_params_sp(CP, CAR.RAM_HD_5TH_GEN, fingerprint, [], alpha_long=alpha_long, is_release_sp=False, docs=False)
+  return CP, CP_SP
+
+
+class TestRamHdRadarSpoofFrames(unittest.TestCase):
+  def setUp(self):
+    self.packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+
+  def _esp1(self, counter=3, pedal=0, speed=80):
+    _, dat, _ = self.packer.make_can_msg("ESP_1", 0, {
+      "Brake_Pedal_State": pedal, "Brake_State": pedal, "Vehicle_Speed": speed, "COUNTER": counter,
+    })
+    return dat
+
+  def _esp2(self, counter=4):
+    _, dat, _ = self.packer.make_can_msg("ESP_2", 0, {"COUNTER": counter, "ACC_TORQUE_REQ": 0})
+    return dat
+
+  def _esp8(self, counter=5, pressure=200, speed=80):
+    _, dat, _ = self.packer.make_can_msg("ESP_8", 0, {
+      "BRK_PRESSURE": pressure, "Vehicle_Speed": speed, "COUNTER": counter,
+    })
+    return dat
+
+  def _ecm2(self, counter=6, override=0):
+    _, dat, _ = self.packer.make_can_msg("ECM_2", 0, {"CRUISE_OVERRIDE": override, "COUNTER": counter})
+    return dat
+
+  def _das3(self, active=1, available=1, decel_req=0, decel=3.9943, torque=0.0, counter=1):
+    _, dat, _ = self.packer.make_can_msg("DAS_3", 2, {
+      "ACC_ACTIVE": active, "ACC_AVAILABLE": available, "ACC_DECEL_REQ": decel_req,
+      "ACC_DECEL": decel, "ENGINE_TORQUE_REQUEST": torque,
+      "ENGINE_TORQUE_REQUEST_MAX": active, "DISABLE_FUEL_SHUTOFF": active, "COUNTER": counter,
+    })
+    return dat
+
+  def test_passthrough_when_stock_inactive(self):
+    mem = SpoofMemory()
+    das3 = parse_das3(self._das3(active=0, available=0))
+    for addr, real in ((ESP_1_ADDR, self._esp1()), (ESP_2_ADDR, self._esp2()),
+                       (ESP_8_ADDR, self._esp8()), (ECM_2_ADDR, self._ecm2())):
+      out = patch_frame(addr, real, das3, mem)
+      self.assertEqual(out[:-1], real[:-1], hex(addr))
+      self.assertTrue(_crc_ok(addr, out))
+      self.assertEqual(get_raw(out, {ESP_1_ADDR: "ESP_1", ESP_2_ADDR: "ESP_2", ESP_8_ADDR: "ESP_8", ECM_2_ADDR: "ECM_2"}[addr], "COUNTER"),
+                       get_raw(real, {ESP_1_ADDR: "ESP_1", ESP_2_ADDR: "ESP_2", ESP_8_ADDR: "ESP_8", ECM_2_ADDR: "ECM_2"}[addr], "COUNTER"))
+
+  def test_patched_fields_counter_and_checksum(self):
+    mem = SpoofMemory()
+    das3 = parse_das3(self._das3(active=1, available=1, decel_req=1, decel=-1.0, torque=-80.0))
+    # seed delay with an earlier inactive-max frame
+    mem.prev_das3 = parse_das3(self._das3(active=0, available=1, counter=0))
+
+    esp1 = patch_frame(ESP_1_ADDR, self._esp1(counter=7, pedal=0), das3, mem)
+    self.assertEqual(get_raw(esp1, "ESP_1", "ACC_Enabled"), 1)
+    self.assertEqual(get_raw(esp1, "ESP_1", "ACC_Engaged"), 1)
+    self.assertEqual(get_raw(esp1, "ESP_1", "BRAKE_PRESSED_ACC"), 1)
+    self.assertEqual(get_raw(esp1, "ESP_1", "COUNTER"), 7)
+    self.assertTrue(_crc_ok(ESP_1_ADDR, esp1))
+    # delayed Brake_State: first patched frame has last_brake_pressed_acc False, pedal 0
+    self.assertEqual(get_raw(esp1, "ESP_1", "Brake_State"), 0)
+    esp1b = patch_frame(ESP_1_ADDR, self._esp1(counter=8, pedal=0), das3, mem)
+    self.assertEqual(get_raw(esp1b, "ESP_1", "Brake_State"), 1)
+
+    esp2 = patch_frame(ESP_2_ADDR, self._esp2(counter=9), das3, mem)
+    self.assertEqual(get_raw(esp2, "ESP_2", "ACC_TORQUE_REQ"), get_raw(das3.raw, "DAS_3", "ENGINE_TORQUE_REQUEST"))
+    self.assertEqual(get_raw(esp2, "ESP_2", "DISABLE_FUEL_SHUTOFF"), 1)
+    # delayed max / DAS_REQ from prev_das3 (inactive)
+    self.assertEqual(get_raw(esp2, "ESP_2", "ACC_TORQUE_REQ_MAX"), 0)
+    self.assertEqual(get_raw(esp2, "ESP_2", "DAS_REQ_ACTIVE"), 0)
+    self.assertEqual(get_raw(esp2, "ESP_2", "COUNTER"), 9)
+    self.assertTrue(_crc_ok(ESP_2_ADDR, esp2))
+
+    real8 = self._esp8(counter=2, pressure=400, speed=90)
+    esp8 = patch_frame(ESP_8_ADDR, real8, das3, mem)
+    self.assertEqual(get_raw(esp8, "ESP_8", "Vehicle_Speed"), get_raw(real8, "ESP_8", "Vehicle_Speed"))
+    self.assertEqual(get_raw(esp8, "ESP_8", "BRK_PRESSURE"), min(1600, int(650 * abs(das3.acc_decel))))
+    self.assertEqual(get_raw(esp8, "ESP_8", "COUNTER"), 2)
+    self.assertTrue(_crc_ok(ESP_8_ADDR, esp8))
+
+    ecm = patch_frame(ECM_2_ADDR, self._ecm2(counter=1, override=0), das3, mem)
+    self.assertEqual(get_raw(ecm, "ECM_2", "CRUISE_OVERRIDE"), 1 if SPOOF_GAS_OVERRIDE else 0)
+    self.assertEqual(get_raw(ecm, "ECM_2", "COUNTER"), 1)
+    self.assertTrue(_crc_ok(ECM_2_ADDR, ecm))
+
+  def test_untouched_bytes_identical_on_passthrough(self):
+    mem = SpoofMemory()
+    real = self._esp1(counter=1, speed=42)
+    out = patch_frame(ESP_1_ADDR, real, parse_das3(self._das3(active=0, available=0)), mem)
+    self.assertEqual(out, real)
+
+  def test_mirror_sends_bus_2(self):
+    mem = SpoofMemory()
+    frames = [(ESP_1_ADDR, self._esp1()), (ECM_2_ADDR, self._ecm2())]
+    sends = mirror_frames(frames, parse_das3(self._das3()), mem)
+    self.assertEqual([s[2] for s in sends], [2, 2])
+    self.assertEqual([s[0] for s in sends], [ESP_1_ADDR, ECM_2_ADDR])
+
+  def test_inactive_acc_torque_raw(self):
+    mem = SpoofMemory()
+    das3 = parse_das3(self._das3(active=0, available=1))
+    out = patch_frame(ESP_2_ADDR, self._esp2(), das3, mem)
+    self.assertEqual(get_raw(out, "ESP_2", "ACC_TORQUE_REQ"), 0x1FFF)
+
+
+class TestRamHdRadarInterface(unittest.TestCase):
+  def _das4(self, packer, state, lead, counter_unused=0):
+    values = {
+      "ACC_STATE": state, "SPEED_DIGITAL": lead, "FCW_BRAKE_DISABLED": 1,
+      "ACC_SET_SPEED_MPH": 65, "ACC_SET_SPEED_KPH": 105,
+      "ACC_HUD_MODE": 2, "ACC_DISTANCE_CONFIG_2": 3,
+    }
+    return packer.make_can_msg("DAS_4", 2, values)
+
+  def test_radar_unavailable_only_cleared_for_ram_hd_spoof(self):
+    CP, CP_SP = _params(True)
+    if RADAR_SPOOF_ENABLED:
+      self.assertFalse(CP.radarUnavailable)
+    CP1500 = CarInterface.get_params(CAR.RAM_1500_5TH_GEN, gen_empty_fingerprint(), [], True, False, False)
+    self.assertTrue(CP1500.radarUnavailable)
+
+  def test_parse_valid_lead_and_vrel(self):
+    CP, CP_SP = _params(True)
+    RI = RadarInterface(CP, CP_SP)
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    # Need two frames so the parser accepts DAS_4 if it ever grows a counter; DAS_4 has none.
+    last = None
+    for i, dist in enumerate((40, 39, 38, 37, 36, 35)):
+      last = RI.update([(i * 60_000_000, [self._das4(packer, 4, dist)])])
+    self.assertIsNotNone(last)
+    self.assertEqual(len(last.points), 1)
+    pt = last.points[0]
+    self.assertEqual(pt.trackId, TRACK_ID)
+    self.assertAlmostEqual(pt.dRel, 35 - LEAD_BIAS_M)
+    self.assertEqual(pt.yRel, 0.0)
+    measured = getattr(pt, "measured", None)
+    if measured is None:
+      measured = pt.deprecated.measured
+    self.assertTrue(measured)
+    self.assertLess(pt.vRel, 0.0)
+
+  def test_invalid_byte_or_state_drops_track(self):
+    CP, CP_SP = _params(True)
+    RI = RadarInterface(CP, CP_SP)
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    RI.update([(0, [self._das4(packer, 4, 40)])])
+    dropped = RI.update([(60_000_000, [self._das4(packer, 4, 0xFE)])])
+    self.assertEqual(list(dropped.points), [])
+    RI.update([(120_000_000, [self._das4(packer, 4, 40)])])
+    dropped = RI.update([(180_000_000, [self._das4(packer, 3, 40)])])
+    self.assertEqual(list(dropped.points), [])
+
+  def test_lead_drel_and_regression(self):
+    self.assertIsNone(lead_drel(0xFE))
+    self.assertIsNone(lead_drel(0xFF))
+    self.assertAlmostEqual(lead_drel(40), 36.5)
+    samples = deque((i * 0.06, 50.0 - i) for i in range(10))
+    self.assertAlmostEqual(vrel_from_window(samples), -1.0 / 0.06, places=5)
+    filt = LeadFilter()
+    v = 0.0
+    for i in range(20):
+      v = filt.update(i * 0.06, 80.0 - 0.5 * i)
+    self.assertLess(v, 0.0)
+
+
+class TestStockAccManager(unittest.TestCase):
+  def _das4(self, state=3, gap=1, speed=50, fault=0):
+    packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    _, dat, _ = packer.make_can_msg("DAS_4", 2, {
+      "ACC_STATE": state, "ACC_DISTANCE_CONFIG_2": gap, "ACC_SET_SPEED_MPH": speed,
+      "ACC_FAULTED": fault, "FCW_BRAKE_DISABLED": 1, "ACC_HUD_MODE": 1,
+    })
+    return parse_das4(dat)
+
+  def test_engage_pulse_rate_limit_and_give_up(self):
+    mgr = StockAccManager()
+    das4 = self._das4(state=3)
+    pulses = []
+    t = 0.0
+    for _ in range(40):
+      inj = mgr.update(t, True, True, das4, 20.0, 20.0)
+      if inj["decel"]:
+        pulses.append(t)
+      t += 0.02
+    self.assertGreaterEqual(len(pulses), 1)
+    for a, b in zip(pulses, pulses[1:], strict=False):
+      self.assertGreaterEqual(b - a, 2.0 - 1e-6)
+    # keep going until give up
+    while not mgr.gave_up and t < 40:
+      mgr.update(t, True, True, das4, 20.0, 20.0)
+      t += 0.02
+    self.assertTrue(mgr.gave_up)
+    self.assertEqual(mgr.tries, 8)
+
+  def test_fault_stops_tries(self):
+    mgr = StockAccManager()
+    inj = mgr.update(0.0, True, True, self._das4(fault=1), 20.0, 20.0)
+    self.assertFalse(any(inj.values()))
+    self.assertTrue(mgr.gave_up)
+
+  def test_gap_and_setspeed_pulses_when_engaged(self):
+    mgr = StockAccManager()
+    engaged = self._das4(state=4, gap=0, speed=40)
+    inj = mgr.update(0.0, True, True, engaged, 20.0, 20.0)
+    self.assertTrue(inj["dist_inc"])
+    # release frame
+    inj = mgr.update(0.02, True, True, engaged, 20.0, 20.0)
+    self.assertFalse(any(inj.values()))
+    # after gap is 3, raise set speed
+    mgr2 = StockAccManager()
+    engaged = self._das4(state=4, gap=3, speed=40)
+    inj = mgr2.update(0.0, True, True, engaged, 25.0, 25.0)
+    self.assertTrue(inj["accel"])
+
+  def test_no_pulses_when_op_disengaged(self):
+    mgr = StockAccManager()
+    inj = mgr.update(0.0, False, True, self._das4(), 20.0, 20.0)
+    self.assertFalse(any(inj.values()))
+
+
+def _lead(d_rel, v_rel=-1.0, a_lead=0.0, radar=False, prob=0.9):
+  return {
+    "dRel": d_rel, "yRel": 0.2, "vRel": v_rel, "vLead": 20.0 + v_rel, "vLeadK": 20.0 + v_rel,
+    "aLeadK": a_lead, "aLeadTau": 0.3, "modelProb": prob, "present": True,
+    "radar": radar, "radarTrackId": TRACK_ID if radar else -1,
+  }
+
+
+class TestRamHdLeadFallback(unittest.TestCase):
+  def test_blend_weight_and_hysteresis(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import (
+      RAM_HD_RADAR_ENTER_M, RAM_HD_RADAR_PREFER_M, RAM_HD_VISION_ENTER_M,
+      RamHdLeadSelector, ram_hd_radar_blend_weight,
+    )
+    self.assertAlmostEqual(RAM_HD_RADAR_PREFER_M, 22.9)
+    self.assertEqual(ram_hd_radar_blend_weight(RAM_HD_VISION_ENTER_M), 0.0)
+    self.assertEqual(ram_hd_radar_blend_weight(RAM_HD_RADAR_ENTER_M), 1.0)
+    mid = 0.5 * (RAM_HD_VISION_ENTER_M + RAM_HD_RADAR_ENTER_M)
+    self.assertAlmostEqual(ram_hd_radar_blend_weight(mid), 0.5)
+    self.assertEqual(ram_hd_radar_blend_weight(10.0), 0.0)
+    self.assertEqual(ram_hd_radar_blend_weight(40.0), 1.0)
+
+    sel = RamHdLeadSelector()
+    self.assertFalse(sel.update(22.0))
+    # still vision until radar dRel exceeds 24.5
+    self.assertFalse(sel.update(24.0))
+    self.assertTrue(sel.update(24.6))
+    # stays radar until below 21.3
+    self.assertTrue(sel.update(22.0))
+    self.assertFalse(sel.update(21.2))
+
+  def test_fuse_radar_alone_vision_alone_and_blend(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    sel = RamHdLeadSelector()
+    radar = _lead(40.0, v_rel=-3.0, radar=True, prob=0.55)
+    vision = _lead(18.0, v_rel=-0.4, a_lead=-0.2)
+    # radar alone
+    out = ram_hd_fuse_lead(None, radar, sel)
+    self.assertTrue(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 40.0)
+    # vision alone
+    sel.reset()
+    out = ram_hd_fuse_lead(vision, None, sel)
+    self.assertFalse(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 18.0)
+    # both, far and disagree: radar, dRel is radar (weight 1)
+    sel.reset()
+    out = ram_hd_fuse_lead(vision, radar, sel)
+    self.assertTrue(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 40.0)
+    # both, close and disagree: vision kinematics, dRel is vision (weight 0)
+    sel.reset()
+    close_radar = _lead(15.0, v_rel=-4.0, radar=True)
+    close_vision = _lead(8.0, v_rel=-0.5, a_lead=-0.3)
+    out = ram_hd_fuse_lead(close_vision, close_radar, sel)
+    self.assertFalse(out["radar"])
+    self.assertAlmostEqual(out["dRel"], 8.0)
+    self.assertAlmostEqual(out["vRel"], -0.5)
+    # blend band, disagree: dRel between the two
+    sel.reset()
+    band_radar = _lead(23.0, v_rel=-2.0, radar=True)
+    band_vision = _lead(10.0, v_rel=-0.2)
+    out = ram_hd_fuse_lead(band_vision, band_radar, sel)
+    self.assertGreater(out["dRel"], 10.0)
+    self.assertLess(out["dRel"], 23.0)
+
+  def test_agree_uses_radar_drel_and_vision_kinematics(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    sel = RamHdLeadSelector()
+    radar = _lead(30.0, v_rel=-5.0, a_lead=1.5, radar=True)
+    vision = _lead(28.0, v_rel=-1.1, a_lead=-0.4)
+    out = ram_hd_fuse_lead(vision, radar, sel)
+    self.assertAlmostEqual(out["dRel"], 30.0)
+    self.assertAlmostEqual(out["vRel"], -1.1)
+    self.assertAlmostEqual(out["aLeadK"], -0.4)
+    self.assertTrue(out["radar"])
+
+  def test_hysteresis_does_not_flip_inside_the_band(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    sel = RamHdLeadSelector()
+    vision = _lead(12.0, v_rel=-0.3)
+    # start far: radar mode
+    ram_hd_fuse_lead(vision, _lead(40.0, radar=True), sel)
+    self.assertTrue(sel.prefer_radar)
+    # drop into the band but stay above 21.3: still radar mode
+    out = ram_hd_fuse_lead(vision, _lead(22.0, radar=True), sel)
+    self.assertTrue(sel.prefer_radar)
+    self.assertTrue(out["radar"])
+    # cross below 21.3: vision mode
+    out = ram_hd_fuse_lead(vision, _lead(21.0, radar=True), sel)
+    self.assertFalse(sel.prefer_radar)
+    self.assertFalse(out["radar"])
+
+  def test_radard_fallback_source_is_ram_hd_gated(self):
+    src = (Path(__file__).resolve().parents[5] / "openpilot/selfdrive/controls/radard.py").read_text()
+    self.assertIn("ram_hd_lead_fallback", src)
+    self.assertIn("ram_hd_fuse_lead", src)
+    self.assertIn("radar_enabled", src)
+    self.assertNotIn("ram_hd_should_prefer_vision", src)
+
+
+if __name__ == "__main__":
+  unittest.main()

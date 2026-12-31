@@ -39,7 +39,9 @@
 // RAM HD addresses
 #define CHRYSLER_RAM_HD_EPS_2            0x220
 #define CHRYSLER_RAM_HD_ESP_1            0x140
+#define CHRYSLER_RAM_HD_ESP_2            0x10C
 #define CHRYSLER_RAM_HD_ESP_8            0x11C
+#define CHRYSLER_RAM_HD_ECM_2            0x120
 #define CHRYSLER_RAM_HD_ECM_5            0x22F
 #define CHRYSLER_RAM_HD_DAS_3            0x1F4
 #define CHRYSLER_RAM_HD_DAS_4            0x1F5
@@ -393,6 +395,16 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // Ram HD long radar spoof: ESP/ECM copies may only be sent on bus 2. The TX whitelist already
+  // rejects other buses; this keeps the hook explicit if a list entry is ever widened.
+  if (chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_HD) &&
+      ((msg->addr == CHRYSLER_RAM_HD_ESP_1) || (msg->addr == CHRYSLER_RAM_HD_ESP_2) ||
+       (msg->addr == CHRYSLER_RAM_HD_ESP_8) || (msg->addr == CHRYSLER_RAM_HD_ECM_2))) {
+    if (msg->bus != 2U) {
+      tx = false;
+    }
+  }
+
   // FORCE CANCEL: only the cancel button press is allowed
   if ((msg->addr == chrysler_get_addrs()->CRUISE_BUTTONS) || (msg->addr == chrysler_get_addrs()->CRUISE_BUTTONS_ALT)) {
     const bool is_cancel = msg->data[0] == 1U;
@@ -565,12 +577,18 @@ static safety_config chrysler_init(uint16_t param) {
     // Long: the wheel buttons (bus 0) are not forwarded to the DASM on bus 2. check_relay blocks the
     // forward and flags a relay malfunction if the message ever shows up on bus 2. openpilot re-sends
     // them with the SET bits cleared.
+    // Radar spoof (experimental): ESP_1/ESP_2/ESP_8/ECM_2 are also blocked 0->2 so openpilot can
+    // rewrite the copies the DASM sees. TX is bus 2 only; bus 0/1 are rejected by the whitelist.
     static const CanMsg CHRYSLER_RAM_HD_LONG_TX_MSGS[] = {
       CHRYSLER_RAM_HD_COMMON_TX_MSGS
       {CHRYSLER_RAM_HD_CRUISE_BUTTONS, 2, 3, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_3, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_4, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_5, 0, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_1, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_2, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_8, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ECM_2, 2, 7, .check_relay = true},
     };
 
     static const CanMsg CHRYSLER_RAM_HD_ALT_BUTTONS_LONG_TX_MSGS[] = {
@@ -579,6 +597,10 @@ static safety_config chrysler_init(uint16_t param) {
       {CHRYSLER_RAM_HD_DAS_3, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_4, 0, 8, .check_relay = true},
       {CHRYSLER_RAM_HD_DAS_5, 0, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_1, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_2, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ESP_8, 2, 8, .check_relay = true},
+      {CHRYSLER_RAM_HD_ECM_2, 2, 7, .check_relay = true},
     };
 
     safety_setup.chrysler_platform = CHRYSLER_RAM_HD;

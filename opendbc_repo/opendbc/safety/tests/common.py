@@ -1176,6 +1176,13 @@ class SafetyTest(SafetyTestBase):
             if attr == 'TestVolkswagenMqbLongSafety' and current_test.startswith('TestSubaru'):
               tx = list(filter(lambda m: m[0] not in [0x122, ], tx))
 
+            # Ram HD long radar spoof TX of ESP_1 (0x140) on bus 2 overlaps Subaru preglobal stop-and-go.
+            ram_hd_long = current_test in ('TestChryslerRamHDLongitudinalSafety', 'TestChryslerRamHDAltButtonLongitudinalSafety')
+            subaru_sng = attr == 'TestSubaruPreglobalStopAndGoSafety'
+            if (ram_hd_long and subaru_sng) or (current_test == 'TestSubaruPreglobalStopAndGoSafety' and attr in (
+                'TestChryslerRamHDLongitudinalSafety', 'TestChryslerRamHDAltButtonLongitudinalSafety')):
+              tx = list(filter(lambda m: not (m[0] == 0x140 and m[1] == 2), tx))
+
             # Volkswagen MQB and Honda Nidec ACC HUD messages overlap
             if attr == 'TestVolkswagenMqbLongSafety' and current_test.startswith('TestHondaNidec'):
               tx = list(filter(lambda m: m[0] not in [0x30c, ], tx))

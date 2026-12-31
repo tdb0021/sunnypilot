@@ -6,6 +6,7 @@ from opendbc.car.chrysler.carcontroller import CarController
 from opendbc.car.chrysler.carstate import CarState
 from opendbc.car.chrysler.radar_interface import RadarInterface
 from opendbc.car.chrysler.ram_hd_blinker import capture_steering_levers
+from opendbc.car.chrysler.ram_hd_radar_spoof import capture_frames, radar_enabled
 from opendbc.car.chrysler.wp_board import capture_trans_gear, capture_wp_board
 from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, CarControllerParams, ChryslerFlags, ChryslerSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
@@ -31,6 +32,12 @@ class CarInterface(CarInterfaceBase):
       captured_gear = capture_trans_gear(can_packets)
       if captured_gear is not None:
         self.CS.trans_gear_dat, self.CS.trans_gear_nanos = captured_gear
+      bus0, das3, das4 = capture_frames(can_packets)
+      self.CS.spoof_bus0_frames = bus0
+      if das3 is not None:
+        self.CS.spoof_das3_dat = das3
+      if das4 is not None:
+        self.CS.spoof_das4_dat = das4
     return super().update(can_packets)
 
   @staticmethod
@@ -56,6 +63,9 @@ class CarInterface(CarInterfaceBase):
 
     # radar parsing needs some work, see https://github.com/commaai/openpilot/issues/26842
     ret.radarUnavailable = True # Bus.radar not in DBC[candidate][Bus.radar]
+    # Ram HD experimental: DAS_4 byte 7 is the stock radar lead distance while ACC is engaged.
+    if candidate == CAR.RAM_HD_5TH_GEN and radar_enabled(ret):
+      ret.radarUnavailable = False
     ret.steerActuatorDelay = 0.1
     ret.steerLimitTimer = 0.4
 

@@ -16,6 +16,10 @@ from openpilot.common.simple_kalman import KF1D
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.car.chrysler.ram_hd_radar_spoof import (
+  TRACK_ID as RAM_HD_RADAR_TRACK_ID, RAM_HD_RADAR_MODEL_PROB, RamHdLeadSelector,
+  radar_enabled, ram_hd_fuse_lead,
+)
 
 
 # Default lead acceleration decay set to 50% at 1s
@@ -182,6 +186,34 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   return lead_dict
 
 
+def ram_hd_lead_fallback(lead_dict: dict[str, Any], tracks: dict[int, Track],
+                         lead_msg: capnp._DynamicStructReader, lead_prob: float,
+                         CP: structs.CarParams, v_ego: float, model_v_ego: float,
+                         selector: RamHdLeadSelector) -> dict[str, Any]:
+  """Ram HD only: the DASM already selected the in-path radar target.
+
+  Beyond 75 ft (22.9 m) prefer the stock radar lead; closer in prefer vision.
+  Hysteresis: switch to radar above 24.5 m, back to vision below 21.3 m.
+  dRel is blended across that band. No vision lead: radar alone. No radar track: vision alone.
+  """
+  if not radar_enabled(CP):
+    return lead_dict
+  track = tracks.get(RAM_HD_RADAR_TRACK_ID)
+  radar = None
+  if track is not None:
+    radar = track.get_RadarState(RAM_HD_RADAR_MODEL_PROB)
+    radar["radar"] = True
+  vision = None
+  if lead_prob > 0.5:
+    vision = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob)
+  elif lead_dict.get("present") and not lead_dict.get("radar"):
+    vision = lead_dict
+  if radar is None and vision is None:
+    return lead_dict
+  return ram_hd_fuse_lead(vision, radar, selector)
+
+
+
 def get_custom_yrel(CP: structs.CarParams, CP_SP: structs.CarParamsSP, lead_dict: dict[str, Any],
                     lead_msg: capnp._DynamicStructReader) -> dict[str, Any]:
   if CP.brand == "hyundai" and (CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC or
@@ -209,6 +241,7 @@ class RadarD:
     self.radar_state_valid = False
 
     self.ready = False
+    self.ram_hd_lead_selector = RamHdLeadSelector()
 
   def update(self, sm: messaging.SubMaster, rr: car.RadarData):
     self.ready = sm.seen['modelV2']
@@ -257,8 +290,10 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
+      lead_one = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
+                          self.CP, self.CP_SP, low_speed_override=True)
+      self.radar_state.leadOne = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
+                                                      self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector)
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False)
 

@@ -213,7 +213,43 @@ class ChryslerRamHDBlinkerTxBase:
       self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
 
 
-class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, ChryslerRamHDBlinkerTxBase, TestChryslerSafety):
+class ChryslerRamHDRadarSpoofTxBase:
+  """Ram HD long: ESP_1/ESP_2/ESP_8/ECM_2 TX on bus 2 only, 0->2 forwarding blocked."""
+
+  SPOOF_TX = ((0x140, 8), (0x10C, 8), (0x11C, 8), (0x120, 7))
+
+  def test_spoof_frames_allowed_only_on_bus_2(self):
+    allowed = getattr(self, "SPOOF_FWD_BLOCKED", False)
+    for controls in (0, 1):
+      self.safety.set_controls_allowed(controls)
+      for addr, length in self.SPOOF_TX:
+        self.assertEqual(allowed, self._tx(common.make_msg(2, addr, length)), f"{addr=:#x}")
+        for bus in (0, 1, 3):
+          self.assertFalse(self._tx(common.make_msg(bus, addr, length)), f"{addr=:#x} {bus=}")
+
+  def test_spoof_frames_wrong_length_rejected(self):
+    for addr, length in self.SPOOF_TX:
+      for bad in range(9):
+        if bad != length:
+          self.assertFalse(self._tx(common.make_msg(2, addr, bad)), f"{addr=:#x} {bad=}")
+
+  def test_spoof_forwarding_blocked_0_to_2_only_in_this_mode(self):
+    blocked = getattr(self, "SPOOF_FWD_BLOCKED", False)
+    for addr, _length in self.SPOOF_TX:
+      self.assertEqual(-1 if blocked else 2, self.safety.safety_fwd_hook(0, addr), f"{addr=:#x}")
+      # DASM -> vehicle forwarding of these IDs is unchanged
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, addr), f"{addr=:#x}")
+
+  def test_spoof_frames_on_bus_2_flag_relay_malfunction_only_when_long(self):
+    blocked = getattr(self, "SPOOF_FWD_BLOCKED", False)
+    self.safety.set_timer(3_000_000)
+    self._rx(common.make_msg(2, 0x140, 8))
+    self.safety.safety_tick()
+    self.assertEqual(blocked, self.safety.get_relay_malfunction())
+
+
+class TestChryslerRamHDSafety(ChryslerRamHDRadarSpoofTxBase, ChryslerRamHDButtonFilterBase, ChryslerRamHDBlinkerTxBase, TestChryslerSafety):
+  SPOOF_FWD_BLOCKED = False
   DBC = "chrysler_ram_hd_generated"
   FILTER_ACTIVE = False
 
@@ -600,10 +636,13 @@ class TestChryslerRamDTLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
 
 
 class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChryslerRamHDSafety):
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x318, 0], [0x23A, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x318, 0], [0x23A, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0],
+             [0x140, 2], [0x10C, 2], [0x11C, 2], [0x120, 2]]
   # The wheel buttons (0x23A, bus 0) are not forwarded to the DASM on bus 2 in long: openpilot re-sends them.
-  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23A,)}
-  FWD_BLACKLISTED_ADDRS = {0: [0x23A], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
+  # Radar spoof also blocks ESP_1/ESP_2/ESP_8/ECM_2 from bus 0 to bus 2.
+  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23A, 0x140, 0x10C, 0x11C, 0x120)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x23A, 0x140, 0x10C, 0x11C, 0x120], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
+  SPOOF_FWD_BLOCKED = True
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_HD | ChryslerSafetyFlags.LONG
   FILTER_ACTIVE = True
   RAM_HD_ICON = True
@@ -612,9 +651,10 @@ class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
 
 
 class TestChryslerRamHDAltButtonLongitudinalSafety(TestChryslerRamHDLongitudinalSafety):
-  TX_MSGS = [[0x275, 0], [0x276, 0], [0x318, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23B,)}
-  FWD_BLACKLISTED_ADDRS = {0: [0x23B], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
+  TX_MSGS = [[0x275, 0], [0x276, 0], [0x318, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0],
+             [0x140, 2], [0x10C, 2], [0x11C, 2], [0x120, 2]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0x276, 0x275, 0x1F4, 0x1F5, 0x271), 2: (0x23B, 0x140, 0x10C, 0x11C, 0x120)}
+  FWD_BLACKLISTED_ADDRS = {0: [0x23B, 0x140, 0x10C, 0x11C, 0x120], 2: [0x275, 0x276, 0x1F4, 0x1F5, 0x271]}
   BUTTON_MSG = "CRUISE_BUTTONS_ALT"
   BUTTON_ADDR = 0x23B
   OTHER_BUTTON_ADDR = 0x23A
