@@ -319,13 +319,20 @@ def ram_hd_tracks_for_lead_two(tracks: dict, enabled: bool) -> dict:
   return {tid: track for tid, track in tracks.items() if tid != TRACK_ID}
 
 
-def ram_hd_drop_duplicate_lead_two(lead_one: dict, lead_two: dict) -> dict:
+def _lead_field(lead, name, default=None):
+  """Read a lead field from a dict or a capnp reader/builder."""
+  if isinstance(lead, dict):
+    return lead.get(name, default)
+  return getattr(lead, name, default)
+
+
+def ram_hd_drop_duplicate_lead_two(lead_one, lead_two):
   """Drop leadTwo when it is the same car as leadOne, or the synthetic radar track."""
-  if not lead_two.get("present"):
+  if not _lead_field(lead_two, "present"):
     return lead_two
-  if lead_two.get("radarTrackId") == TRACK_ID:
+  if _lead_field(lead_two, "radarTrackId") == TRACK_ID:
     return {"present": False}
-  if lead_one.get("present") and abs(float(lead_one["dRel"]) - float(lead_two["dRel"])) <= LEAD_TWO_SAME_M:
+  if _lead_field(lead_one, "present") and abs(float(_lead_field(lead_one, "dRel")) - float(_lead_field(lead_two, "dRel"))) <= LEAD_TWO_SAME_M:
     return {"present": False}
   return lead_two
 

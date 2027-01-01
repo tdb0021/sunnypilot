@@ -301,14 +301,15 @@ class RadarD:
 
       lead_one = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
                           self.CP, self.CP_SP, low_speed_override=True)
-      self.radar_state.leadOne = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
-                                                      self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector,
-                                                      ram_hd_speed_valid)
+      lead_one_out = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
+                                          self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector,
+                                          ram_hd_speed_valid)
+      self.radar_state.leadOne = lead_one_out
       lead_two_tracks = ram_hd_tracks_for_lead_two(self.tracks, radar_enabled(self.CP))
       lead_two = get_lead(self.v_ego, self.ready, lead_two_tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                           self.CP, self.CP_SP, low_speed_override=False)
       if radar_enabled(self.CP):
-        lead_two = ram_hd_drop_duplicate_lead_two(self.radar_state.leadOne, lead_two)
+        lead_two = ram_hd_drop_duplicate_lead_two(lead_one_out, lead_two)
       self.radar_state.leadTwo = lead_two
 
   def publish(self, pm: messaging.PubMaster):

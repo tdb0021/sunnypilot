@@ -638,6 +638,9 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertIn("radar_enabled", src)
     self.assertIn("ram_hd_tracks_for_lead_two", src)
     self.assertIn("ram_hd_drop_duplicate_lead_two", src)
+    self.assertIn("lead_one_out = ram_hd_lead_fallback", src)
+    self.assertIn("ram_hd_drop_duplicate_lead_two(lead_one_out, lead_two)", src)
+    self.assertNotIn("ram_hd_drop_duplicate_lead_two(self.radar_state.leadOne", src)
     self.assertNotIn("ram_hd_should_prefer_vision", src)
 
   def test_lead_two_excludes_synthetic_track_and_same_car(self):
@@ -656,6 +659,16 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertFalse(ram_hd_drop_duplicate_lead_two(lead_one_close, vision_same)["present"])
     farther = {"present": True, "dRel": 40.0, "radar": False, "radarTrackId": -1}
     self.assertTrue(ram_hd_drop_duplicate_lead_two(lead_one, farther)["present"])
+
+    # radard assigns the fallback dict onto a capnp builder. The helper must accept that builder.
+    from openpilot.cereal import log
+    radar_state = log.RadarState.new_message()
+    radar_state.leadOne = {"present": True, "dRel": 27.5, "radarTrackId": -1}
+    lead_two = {"present": True, "dRel": 28.0, "radar": False, "radarTrackId": -1}
+    dropped = ram_hd_drop_duplicate_lead_two(radar_state.leadOne, lead_two)
+    self.assertFalse(dropped["present"])
+    kept = ram_hd_drop_duplicate_lead_two(radar_state.leadOne, farther)
+    self.assertTrue(kept["present"])
 
 
 if __name__ == "__main__":
