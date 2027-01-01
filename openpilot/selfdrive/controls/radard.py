@@ -22,6 +22,30 @@ from opendbc.car.chrysler.ram_hd_radar_spoof import (
 )
 
 
+# LeadData fields that capnp will accept. Internal fusion flags such as vRelValid stay off this dict.
+_LEAD_DATA_FIELDS = tuple(
+  name for name in log.RadarState.LeadData.schema.fieldnames if name != "deprecated"
+)
+_LEAD_DATA_BOOLS = {"present", "radar"}
+_LEAD_DATA_INTS = {"radarTrackId"}
+
+
+def lead_data_for_capnp(lead: dict[str, Any]) -> dict[str, Any]:
+  """Keep only RadarState.LeadData schema fields and cast them for capnp assignment."""
+  out: dict[str, Any] = {}
+  for name in _LEAD_DATA_FIELDS:
+    if name not in lead:
+      continue
+    value = lead[name]
+    if name in _LEAD_DATA_BOOLS:
+      out[name] = bool(value)
+    elif name in _LEAD_DATA_INTS:
+      out[name] = int(value)
+    else:
+      out[name] = float(value)
+  return out
+
+
 # Default lead acceleration decay set to 50% at 1s
 _LEAD_ACCEL_TAU = 1.5
 
@@ -304,13 +328,13 @@ class RadarD:
       lead_one_out = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
                                           self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector,
                                           ram_hd_speed_valid)
-      self.radar_state.leadOne = lead_one_out
+      self.radar_state.leadOne = lead_data_for_capnp(lead_one_out)
       lead_two_tracks = ram_hd_tracks_for_lead_two(self.tracks, radar_enabled(self.CP))
       lead_two = get_lead(self.v_ego, self.ready, lead_two_tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                           self.CP, self.CP_SP, low_speed_override=False)
       if radar_enabled(self.CP):
         lead_two = ram_hd_drop_duplicate_lead_two(lead_one_out, lead_two)
-      self.radar_state.leadTwo = lead_two
+      self.radar_state.leadTwo = lead_data_for_capnp(lead_two)
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None

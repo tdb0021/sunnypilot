@@ -585,6 +585,7 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
     # Do not substitute a speed held from a previous target.
     if radar.get("vRelValid", True):
       selector.last_vrel = float(radar["vRel"])
+    out.pop("vRelValid", None)
     return out
 
   radar_d = float(radar["dRel"])
@@ -613,6 +614,7 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
   out["yRel"] = float(vision["yRel"])
   out["present"] = True
   out["radar"] = True
+  out.pop("vRelValid", None)
   return out
 
 
