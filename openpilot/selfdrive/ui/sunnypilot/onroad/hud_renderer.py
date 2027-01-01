@@ -16,6 +16,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.smart_cruise_control import SmartC
 from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalController
 from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.long_accel_dot import LongAccelDotRenderer
+from openpilot.selfdrive.ui.sunnypilot.onroad.lead_comparison import LeadComparisonRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.gps_long_status import GpsLongStatusRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -40,6 +41,7 @@ class HudRendererSP(HudRenderer):
     self.speed_renderer = SpeedRenderer()
     self.long_accel_dot = LongAccelDotRenderer()
     self.gps_long_status = GpsLongStatusRenderer()
+    self.lead_comparison = LeadComparisonRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
 
     self.pcm_cruise_speed: bool = True
@@ -153,3 +155,4 @@ class HudRendererSP(HudRenderer):
     self.circular_alerts_renderer.render(rect)
     self.rocket_fuel.render(rect, ui_state.sm)
     self.gps_long_status.render(rect)
+    self.lead_comparison.render(rect)
