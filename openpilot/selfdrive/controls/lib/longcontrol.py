@@ -71,12 +71,15 @@ class LongControl:
     self._grade_ff_log_t = 0.0
     # True while the last Ram HD command was in friction-brake mode (entered at -0.70, left at -0.30).
     self.esp_brake = False
+    # True while the Ram HD lead PI floor is holding the command above brake entry.
+    self.lead_floor_active = False
 
   def reset(self):
     self.pid.reset()
     self.ovs_brake = False
     self.no_lead_prev = False
     self.esp_brake = False
+    self.lead_floor_active = False
     # Pitch filter is cleared on disengage; the applied FF itself ramps to 0 in GradeFF.update.
 
   def _grade_ff(self, active, CS, pitch, pose_valid, pid_state, v_cruise, lead_gate, radar_ok):
@@ -108,6 +111,7 @@ class LongControl:
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
 
+    was_stopping = self.long_control_state == LongCtrlState.stopping
     self.long_control_state = long_control_state_trans(self.CP_SP, active, self.long_control_state,
                                                        should_stop, CS.brakePressed,
                                                        CS.cruiseState.standstill)
@@ -119,7 +123,8 @@ class LongControl:
       output_accel = 0.
 
     elif self.long_control_state == LongCtrlState.stopping:
-      output_accel = self.last_output_accel
+      # First stopping frame starts from the harder of the last command and the plan, not a coasting last command.
+      output_accel = min(self.last_output_accel, a_target) if not was_stopping else self.last_output_accel
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
         # TODO: can we just go straight to stopAccel?
@@ -189,15 +194,31 @@ class LongControl:
 
   def _ram_hd_lead_brake_limits(self, output_accel, a_target, accel_limits):
     """Keep a mild planner request from entering the friction brake on PI windup alone."""
+    hard_plan = a_target <= CarControllerParams.BRAKE_ENTER_ACCEL
+    if self.lead_floor_active and (hard_plan or self.esp_brake):
+      # The floor raised the integrator. Drop that stored value so a harder plan is not held soft.
+      self.pid.i = 0.0
+      self.lead_floor_active = False
+      output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
     if self.esp_brake:
-      if self.pid.i < RAM_HD_BRAKE_I_MIN:
+      # Mild brake entries keep the -0.10 windup cap. A plan at or below -1.0 may wind down to the plan.
+      if a_target > -1.0 and self.pid.i < RAM_HD_BRAKE_I_MIN:
         self.pid.i = RAM_HD_BRAKE_I_MIN
         output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+      elif a_target <= -1.0:
+        # Do not let the integrator hold the command softer than the plan.
+        if output_accel > a_target:
+          self.pid.i += a_target - output_accel
+          output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
       return output_accel
-    if a_target <= CarControllerParams.BRAKE_ENTER_ACCEL:
+    if hard_plan:
+      if output_accel > a_target:
+        self.pid.i += a_target - output_accel
+        output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
       return output_accel
     i_min = RAM_HD_LEAD_PI_FLOOR - self.pid.p - self.pid.d - self.pid.f
     if self.pid.i < i_min:
       self.pid.i = i_min
     output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+    self.lead_floor_active = True
     return max(output_accel, RAM_HD_LEAD_PI_FLOOR)

@@ -541,19 +541,23 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         # Inside the hysteresis band the request can be above 0, which the safety rejects as ACC_DECEL.
         decel = min(self.accel, 0.0)
         # Ram HD: ramp ACC_DECEL from the measured decel. No-lead overspeed keeps the 0.4 m/s^3 ramp.
-        # A mild lead entry (request above -1.2) ramps at 1.5 m/s^3. Harder requests, stopping, FCW and the
-        # stop hold bypass the ramp. Brake-mode enter/exit hysteresis is unchanged.
+        # A mild lead entry ramps at 1.5 m/s^3 from the brake-entry threshold, not from aEgo.
+        # Command <= -1.2, plan <= -1.0, stopping, FCW and the stop hold bypass the ramp.
         set_speed = CC.hudControl.setSpeed
         fcw = bool(getattr(CC, "fcw", False))
+        a_target = float(getattr(CC_SP, "aTarget", 0.0))
         lead_ramp = (self.CP.carFingerprint in RAM_HD and CC.hudControl.leadVisible and
                      not stopping and not fcw and not self.stop_hold and not self.gov and
-                     self.accel > p.LEAD_BRAKE_BYPASS_ACCEL)
+                     self.accel > p.LEAD_BRAKE_BYPASS_ACCEL and a_target > p.LEAD_BRAKE_BYPASS_PLAN)
         no_lead_ramp = (self.CP.carFingerprint in RAM_HD and not CC.hudControl.leadVisible and set_speed > 0.0 and
                         not stopping and not self.stop_hold and not self.gov and self.accel > p.NO_LEAD_BRAKE_BYPASS_ACCEL and
                         (self.decel_ramp is not None or v_ego - set_speed >= p.DRAG_ENTER_OVERSPEED))
         if lead_ramp or no_lead_ramp:
           if self.decel_ramp is None:
-            self.decel_ramp = min(max(self.a_ego_filt, p.COAST_BRAKE_ACCEL), 0.0)
+            if lead_ramp:
+              self.decel_ramp = p.BRAKE_ENTER_ACCEL
+            else:
+              self.decel_ramp = min(max(self.a_ego_filt, p.COAST_BRAKE_ACCEL), 0.0)
           jerk = p.LEAD_BRAKE_JERK if lead_ramp else p.NO_LEAD_BRAKE_JERK
           step = jerk * DT_CTRL
           self.decel_ramp = float(np.clip(decel, self.decel_ramp - step, self.decel_ramp + step))

@@ -151,13 +151,13 @@ class TestRamHdRadarInterface(unittest.TestCase):
     packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
     # Need two frames so the parser accepts DAS_4 if it ever grows a counter; DAS_4 has none.
     last = None
-    for i, dist in enumerate((40, 39, 38, 37, 36, 35)):
+    for i, dist in enumerate((40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29)):
       last = RI.update([(i * 60_000_000, [self._das4(packer, 4, dist)])])
     self.assertIsNotNone(last)
     self.assertEqual(len(last.points), 1)
     pt = last.points[0]
     self.assertEqual(pt.trackId, TRACK_ID)
-    self.assertAlmostEqual(pt.dRel, 35 - LEAD_BIAS_M, places=5)
+    self.assertAlmostEqual(pt.dRel, 29 - LEAD_BIAS_M, places=5)
     self.assertEqual(pt.yRel, 0.0)
     measured = getattr(pt, "measured", None)
     if measured is None:
@@ -192,8 +192,10 @@ class TestRamHdRadarInterface(unittest.TestCase):
     before = v
     v = filt.update(t + 0.06, float(int(d)) - 8.0)
     self.assertEqual(len(filt.samples), 1)
-    self.assertEqual(v, 0.0)
-    self.assertNotAlmostEqual(before, v)
+    self.assertIsNone(v)
+    self.assertIsNotNone(filt.last_vrel)
+    self.assertAlmostEqual(filt.last_vrel, before, places=5)
+    self.assertNotEqual(filt.last_vrel, 0.0)
 
     sel = RamHdLeadSelector()
     vision = _lead(32.0, v_rel=-0.4)
@@ -212,6 +214,47 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertAlmostEqual(prev, -2.0, delta=0.05)
     self.assertAlmostEqual(out["vLead"], 25.0 - 2.0, places=5)
     self.assertAlmostEqual(out["aLeadK"], vision["aLeadK"])
+
+  def test_range_rate_start_and_jump_do_not_report_zero(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    filt = LeadFilter()
+    # Track start: fewer than 3 samples, and under 0.6 s, must not invent a zero speed.
+    self.assertIsNone(filt.update(0.00, 40.0))
+    self.assertIsNone(filt.update(0.06, 39.0))
+    self.assertIsNone(filt.update(0.12, 39.0))
+    self.assertIsNone(filt.last_vrel)
+
+    sel = RamHdLeadSelector()
+    vision = _lead(32.0, v_rel=-1.6)
+    radar = _lead(32.2, v_rel=0.0, radar=True)
+    radar["vRelValid"] = False
+    radar["vLead"] = 25.0
+    out = ram_hd_fuse_lead(vision, radar, sel, dt=0.05)
+    self.assertAlmostEqual(out["vRel"], -1.6, places=5)
+    self.assertNotEqual(out["vRel"], 0.0)
+
+    # After a valid estimate, a jump holds that estimate instead of dropping to 0.
+    filt = LeadFilter()
+    t = 0.0
+    d = 40.0
+    est = None
+    for _ in range(16):
+      t += 0.06
+      d -= 1.7 * 0.06
+      est = filt.update(t, float(int(d)))
+    self.assertIsNotNone(est)
+    self.assertLess(est, -1.0)
+    held = filt.last_vrel
+    self.assertIsNone(filt.update(t + 0.06, float(int(d)) - 8.0))
+    self.assertAlmostEqual(filt.last_vrel, held, places=5)
+
+    radar_only = _lead(30.0, v_rel=0.0, radar=True)
+    radar_only["vRelValid"] = False
+    radar_only["vLead"] = 25.0
+    sel.last_vrel = held
+    held_out = ram_hd_fuse_lead(None, radar_only, sel, dt=0.05)
+    self.assertAlmostEqual(held_out["vRel"], held, places=5)
+    self.assertNotEqual(held_out["vRel"], 0.0)
 
   def test_lead_drel_and_regression(self):
     self.assertIsNone(lead_drel(0x00))

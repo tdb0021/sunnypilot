@@ -165,9 +165,11 @@ class CarControllerParams:
   # NO_LEAD_BRAKE_BYPASS_ACCEL, a lead, stopping, the stop hold or the creep governor is never ramped.
   NO_LEAD_BRAKE_JERK = 0.4            # m/s^3
   NO_LEAD_BRAKE_BYPASS_ACCEL = -1.0   # m/s^2
-  # Mild lead brake entry: ramp ACC_DECEL from filtered aEgo instead of stepping to the request.
+  # Mild lead brake entry: ramp ACC_DECEL from the brake-entry threshold toward the request.
+  # A plan or command at or below the bypass values, stopping, and FCW step immediately.
   LEAD_BRAKE_JERK = 1.5               # m/s^3
   LEAD_BRAKE_BYPASS_ACCEL = -1.2      # m/s^2
+  LEAD_BRAKE_BYPASS_PLAN = -1.0       # m/s^2
   # While stopping, the friction brake asks for at least this much decel (unchanged: -0.25).
   STOPPING_BRAKE_ACCEL = -0.25  # m/s^2
   # Below this decel, also send the GR_MAX_REQ=4 stock used at the bottom of the hard stop.

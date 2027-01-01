@@ -105,11 +105,17 @@ class RadarInterface(RadarInterfaceBase):
     pt = self.pts[TRACK_ID]
     pt.dRel = d_rel
     pt.yRel = 0.0
-    pt.vRel = self.lead_filter.update(self.radar_time, d_rel)
+    estimate = self.lead_filter.update(self.radar_time, d_rel)
+    # measured False means the range rate is not ready and there is no previous estimate to hold.
+    speed_valid = estimate is not None or self.lead_filter.last_vrel is not None
+    if estimate is not None:
+      pt.vRel = estimate
+    elif self.lead_filter.last_vrel is not None:
+      pt.vRel = self.lead_filter.last_vrel
     # measured lives in the deprecated RadarPoint group on this release schema
     try:
-      pt.measured = True
+      pt.measured = speed_valid
     except Exception:
-      pt.deprecated.measured = True
+      pt.deprecated.measured = speed_valid
     ret.points = [pt]
     return ret

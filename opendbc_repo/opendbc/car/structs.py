@@ -145,6 +145,7 @@ class CarControlSP:
   leadTwo: 'LeadData' = field(default_factory=lambda: LeadData())
   intelligentCruiseButtonManagement: 'IntelligentCruiseButtonManagement' = field(default_factory=lambda: IntelligentCruiseButtonManagement())
   irrelevantLead: bool = False
+  aTarget: float = 0.0
 
   @auto_dataclass
   class Param:

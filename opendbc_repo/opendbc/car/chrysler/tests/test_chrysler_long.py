@@ -496,7 +496,7 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = request
     seq = self._brake_frames(CI, CC, 80)
     step = p.LEAD_BRAKE_JERK * DT_CTRL
-    start = min(max(measured, p.COAST_BRAKE_ACCEL), 0.0)
+    start = p.BRAKE_ENTER_ACCEL
     self.assertGreater(seq[0][1], request + 0.05)
     self.assertAlmostEqual(seq[0][1], start - step, delta=0.01)
     for a, b in zip(seq, seq[1:], strict=False):
@@ -509,6 +509,22 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.actuators.accel = -1.3
     first = self._brake_frames(CI, CC, 2)[0][1]
     self.assertAlmostEqual(first, -1.3, places=2)
+    self.assertIsNone(CI.CC.decel_ramp)
+
+    # Plan already at -1.0 bypasses the ramp even if the command is still mild.
+    CI, CC = self._long_ci(vego)
+    CI.CS.out.aEgo = measured
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = -0.8
+    hard_plan = structs.CarControlSP(aTarget=-1.0)
+    first = None
+    for _ in range(2):
+      _, sends = CI.apply(CC.as_reader(), hard_plan, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4 and first is None:
+          raw_decel = ((dat[2] & 0x0F) << 8) | dat[3]
+          first = raw_decel * 0.004885 - 16.0
+    self.assertAlmostEqual(first, -0.8, places=2)
     self.assertIsNone(CI.CC.decel_ramp)
 
   def test_brake_mode_has_hysteresis(self):

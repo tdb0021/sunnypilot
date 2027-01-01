@@ -110,9 +110,10 @@ class ControlsExt(ModelStateBase):
     }
 
     # Set in Controls.state_control for Ram HD. False leaves the drag rule on today's leadVisible path.
+    a_target = float(sm['longitudinalPlan'].aTarget) if sm.valid.get('longitudinalPlan', False) else 0.0
     return custom.CarControlSP.new_message(leadOne=self._leads[0], leadTwo=self._leads[1], mads=mads,
                                            intelligentCruiseButtonManagement=icbm,
-                                           irrelevantLead=self.irrelevant_lead)
+                                           irrelevantLead=self.irrelevant_lead, aTarget=a_target)
 
   @staticmethod
   def publish_ext(CC_SP: custom.CarControlSP, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

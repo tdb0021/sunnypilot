@@ -48,12 +48,31 @@ class TestRamHdLeadPiFloor(unittest.TestCase):
     self.assertTrue(loc.esp_brake)
     self.assertGreaterEqual(loc.pid.i, RAM_HD_BRAKE_I_MIN - 1e-6)
 
-  def test_stopping_is_unchanged(self):
+  def test_stopping_starts_from_the_harder_of_last_command_and_plan(self):
+    from openpilot.common.realtime import DT_CTRL
     loc = self._loc()
-    loc.update(True, _cs(-0.2), -0.5, False, LIMITS)
-    out = loc.update(True, _cs(-0.2), -0.5, True, LIMITS)
+    loc.update(True, _cs(-0.2), -0.2, False, LIMITS)
+    loc.last_output_accel = -0.2
+    out = loc.update(True, _cs(-0.2), -1.0, True, LIMITS)
     self.assertEqual(loc.long_control_state, LongCtrlState.stopping)
-    self.assertLess(out, 0.0)
+    self.assertAlmostEqual(out, -1.0 - DT_CTRL, places=5)
+
+  def test_hard_plan_is_not_softer_than_the_old_gap(self):
+    # Old code lagged the plan by at most 0.24 m/s^2. After a mild floor, a plan of -1.2
+    # must not stay softer than that.
+    loc = self._loc()
+    for _ in range(200):
+      loc.update(True, _cs(-0.30), -0.5, False, LIMITS)
+    self.assertTrue(loc.lead_floor_active)
+    raised = loc.pid.i
+    out = loc.update(True, _cs(-0.30), -1.2, False, LIMITS)
+    self.assertLessEqual(out, -1.2 + 0.24)
+    self.assertLessEqual(out, -1.2 + 1e-6)
+    self.assertFalse(loc.lead_floor_active)
+    self.assertNotAlmostEqual(loc.pid.i, raised, places=3)
+    for _ in range(30):
+      out = loc.update(True, _cs(-0.40), -1.2, False, LIMITS)
+      self.assertLessEqual(out, -1.2 + 0.24)
 
 
 if __name__ == "__main__":

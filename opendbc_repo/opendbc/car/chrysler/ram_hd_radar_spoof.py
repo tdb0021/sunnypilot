@@ -57,6 +57,8 @@ LEAD_TWO_SAME_M = 5.0
 LEAD_INVALID = (0x00, 0xFE, 0xFF)
 VREL_WINDOW_S = 1.2
 VREL_JUMP_M = 5.0
+VREL_MIN_SAMPLES = 3
+VREL_MIN_SPAN_S = 0.6
 DAS_4_HZ = 16.67
 TRACK_ID = 1
 
@@ -347,17 +349,28 @@ def vrel_from_window(samples: deque[tuple[float, float]]) -> float:
 @dataclass
 class LeadFilter:
   samples: deque[tuple[float, float]] = field(default_factory=lambda: deque())
+  last_vrel: float | None = None
 
-  def update(self, t: float, d_rel: float) -> float:
+  def ready(self) -> bool:
+    if len(self.samples) < VREL_MIN_SAMPLES:
+      return False
+    return (self.samples[-1][0] - self.samples[0][0]) >= VREL_MIN_SPAN_S
+
+  def update(self, t: float, d_rel: float) -> float | None:
+    """Range rate once the window is long enough. None means do not publish a new radar speed."""
     if self.samples and abs(d_rel - self.samples[-1][1]) > VREL_JUMP_M:
       self.samples.clear()
     self.samples.append((t, d_rel))
     while self.samples and (t - self.samples[0][0]) > VREL_WINDOW_S:
       self.samples.popleft()
-    return vrel_from_window(self.samples)
+    if not self.ready():
+      return None
+    self.last_vrel = vrel_from_window(self.samples)
+    return self.last_vrel
 
   def reset(self) -> None:
     self.samples.clear()
+    self.last_vrel = None
 
 
 @dataclass
@@ -487,6 +500,7 @@ class RamHdLeadSelector:
   def __init__(self):
     self.prefer_radar: bool | None = None
     self.weight: float | None = None
+    self.last_vrel: float | None = None
 
   def update(self, radar_drel: float) -> bool:
     was = self.prefer_radar
@@ -514,6 +528,7 @@ class RamHdLeadSelector:
   def reset(self) -> None:
     self.prefer_radar = None
     self.weight = None
+    self.last_vrel = None
 
 
 def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLeadSelector,
@@ -535,7 +550,14 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
     out = dict(radar)
     out["present"] = True
     out["radar"] = True
-    # Radar-only: speed comes from the range-rate estimate already on the track.
+    # Radar-only: hold the last valid range rate until a new estimate is ready. Never publish 0 by default.
+    if radar.get("vRelValid", True):
+      selector.last_vrel = float(radar["vRel"])
+    elif selector.last_vrel is not None:
+      v_ego = float(radar["vLead"]) - float(radar["vRel"])
+      out["vRel"] = selector.last_vrel
+      out["vLead"] = v_ego + selector.last_vrel
+      out["vLeadK"] = v_ego + selector.last_vrel
     return out
 
   radar_d = float(radar["dRel"])
@@ -552,7 +574,11 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
   else:
     out = dict(radar)
     out["dRel"] = radar_d
-  _blend_radar_speed(out, vision, radar, weight)
+  # Until the range-rate window is ready, speed stays on vision. Distance can still follow radar.
+  speed_weight = weight if radar.get("vRelValid", True) else 0.0
+  if radar.get("vRelValid", True):
+    selector.last_vrel = float(radar["vRel"])
+  _blend_radar_speed(out, vision, radar, speed_weight)
   # aLeadK stays on vision while a camera lead is present. A range-rate accel from 1 m steps
   # is not clearly better, so the conservative choice is the vision lead accel.
   out["aLeadK"] = float(vision["aLeadK"])

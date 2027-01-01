@@ -391,6 +391,7 @@ struct CarControlSP @0xa5cd762cd951a455 {
   leadTwo @3 :LeadData;
   intelligentCruiseButtonManagement @4 :IntelligentCruiseButtonManagement;
   irrelevantLead @5 :Bool;  # Ram HD: far cruise lead ignored by the no-lead drag rule. False is today's behavior.
+  aTarget @6 :Float32;  # Ram HD: planner accel target, so a hard plan can bypass the lead brake ramp.
 
   struct Param {
     key @0 :Text;

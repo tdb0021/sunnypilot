@@ -189,7 +189,7 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
 def ram_hd_lead_fallback(lead_dict: dict[str, Any], tracks: dict[int, Track],
                          lead_msg: capnp._DynamicStructReader, lead_prob: float,
                          CP: structs.CarParams, v_ego: float, model_v_ego: float,
-                         selector: RamHdLeadSelector) -> dict[str, Any]:
+                         selector: RamHdLeadSelector, radar_speed_valid: bool = True) -> dict[str, Any]:
   """Ram HD only: the DASM already selected the in-path radar target.
 
   Beyond 75 ft (22.9 m) prefer the stock radar lead; closer in prefer vision.
@@ -203,6 +203,7 @@ def ram_hd_lead_fallback(lead_dict: dict[str, Any], tracks: dict[int, Track],
   if track is not None:
     radar = track.get_RadarState(RAM_HD_RADAR_MODEL_PROB)
     radar["radar"] = True
+    radar["vRelValid"] = bool(radar_speed_valid)
   vision = None
   if lead_prob > 0.5:
     vision = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob)
@@ -252,6 +253,14 @@ class RadarD:
       self.last_v_ego_frame = sm.recv_frame['carState']
 
     ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
+    ram_hd_speed_valid = True
+    for pt in rr.points:
+      if pt.trackId == RAM_HD_RADAR_TRACK_ID:
+        measured = getattr(pt, "measured", None)
+        if measured is None:
+          measured = pt.deprecated.measured
+        ram_hd_speed_valid = bool(measured)
+        break
 
     # *** remove missing points from meta data ***
     for ids in list(self.tracks.keys()):
@@ -293,7 +302,8 @@ class RadarD:
       lead_one = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
                           self.CP, self.CP_SP, low_speed_override=True)
       self.radar_state.leadOne = ram_hd_lead_fallback(lead_one, self.tracks, leads_v3[0], self.lead_prob_filters[0].x,
-                                                      self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector)
+                                                      self.CP, self.v_ego, model_v_ego, self.ram_hd_lead_selector,
+                                                      ram_hd_speed_valid)
       lead_two_tracks = ram_hd_tracks_for_lead_two(self.tracks, radar_enabled(self.CP))
       lead_two = get_lead(self.v_ego, self.ready, lead_two_tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                           self.CP, self.CP_SP, low_speed_override=False)
