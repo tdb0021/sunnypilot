@@ -59,6 +59,7 @@ VREL_WINDOW_S = 1.2
 VREL_JUMP_M = 5.0
 VREL_MIN_SAMPLES = 3
 VREL_MIN_SPAN_S = 0.6
+VREL_MAX_MPS = 40.0
 DAS_4_HZ = 16.67
 TRACK_ID = 1
 
@@ -329,6 +330,10 @@ def ram_hd_drop_duplicate_lead_two(lead_one: dict, lead_two: dict) -> dict:
   return lead_two
 
 
+def _clamp_vrel(v_rel: float) -> float:
+  return float(max(-VREL_MAX_MPS, min(VREL_MAX_MPS, v_rel)))
+
+
 def vrel_from_window(samples: deque[tuple[float, float]]) -> float:
   """Linear regression slope of dRel vs time. samples are (t, dRel)."""
   n = len(samples)
@@ -371,23 +376,18 @@ class LeadFilter:
       self.samples.popleft()
     if not self.ready():
       return None
-    self.last_vrel = vrel_from_window(self.samples)
+    self.last_vrel = _clamp_vrel(vrel_from_window(self.samples))
     self.jumped = False
     self.pre_jump_vrel = None
     return self.last_vrel
 
   def conservative_vrel(self) -> float:
-    """Radar-only warm-up speed. Never the previous target's raw speed."""
+    """Radar-only warm-up speed. Never a two-sample difference, and never an unclamped previous speed."""
     if self.jumped:
-      # More closing of the old estimate and 0. A previous opening speed becomes 0.
-      prev = 0.0 if self.pre_jump_vrel is None else self.pre_jump_vrel
+      # More closing of the previous estimate and 0. Clamp that estimate to the plausible range first.
+      prev = 0.0 if self.pre_jump_vrel is None else _clamp_vrel(self.pre_jump_vrel)
       return min(prev, 0.0)
-    if len(self.samples) >= 2:
-      t0, d0 = self.samples[0]
-      t1, d1 = self.samples[-1]
-      dt = t1 - t0
-      if dt > 1e-3:
-        return min(0.0, (d1 - d0) / dt)
+    # Track start: assume the lead is matching speed until the regression window is ready.
     return 0.0
 
   def reset(self) -> None:

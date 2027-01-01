@@ -261,21 +261,43 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertAlmostEqual(only["vRel"], 0.0, places=5)
     self.assertLess(only["vRel"], est)
 
-  def test_radar_only_start_uses_a_conservative_closing_speed(self):
-    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+  def test_radar_only_start_holds_matching_speed_until_the_window_is_ready(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import VREL_MAX_MPS, RamHdLeadSelector, ram_hd_fuse_lead
     filt = LeadFilter()
     self.assertIsNone(filt.update(0.00, 40.0))
     self.assertEqual(filt.conservative_vrel(), 0.0)
-    self.assertIsNone(filt.update(0.06, 38.8))
-    # Two samples closing at 20 m/s over 0.06 s. Conservative speed is the closing diff, not a stale hold.
-    self.assertAlmostEqual(filt.conservative_vrel(), min(0.0, (38.8 - 40.0) / 0.06), places=5)
-    self.assertLess(filt.conservative_vrel(), 0.0)
-    radar = _lead(38.8, v_rel=filt.conservative_vrel(), radar=True)
+    # One 1 m quantized step in 60 ms is -16.7 m/s. Warm-up must not publish that.
+    self.assertIsNone(filt.update(0.06, 39.0))
+    self.assertEqual(filt.conservative_vrel(), 0.0)
+    self.assertNotAlmostEqual(filt.conservative_vrel(), (39.0 - 40.0) / 0.06, places=1)
+    radar = _lead(39.0, v_rel=filt.conservative_vrel(), radar=True)
     radar["vRelValid"] = False
-    radar["vLead"] = 25.0 + radar["vRel"]
+    radar["vLead"] = 25.0
     out = ram_hd_fuse_lead(None, radar, RamHdLeadSelector(), dt=0.05)
-    self.assertAlmostEqual(out["vRel"], filt.conservative_vrel(), places=5)
-    self.assertLess(out["vRel"], 0.0)
+    self.assertAlmostEqual(out["vRel"], 0.0, places=5)
+
+    # A ready estimate is clamped to the plausible range.
+    wild = LeadFilter()
+    t = 0.0
+    d = 80.0
+    est = None
+    for _ in range(16):
+      t += 0.06
+      d -= 4.0
+      est = wild.update(t, d)
+    self.assertIsNotNone(est)
+    self.assertLessEqual(abs(est), VREL_MAX_MPS)
+    self.assertAlmostEqual(est, -VREL_MAX_MPS, places=5)
+
+  def test_jump_without_vision_clamps_the_previous_estimate(self):
+    filt = LeadFilter()
+    filt.jumped = True
+    filt.pre_jump_vrel = -80.0
+    self.assertAlmostEqual(filt.conservative_vrel(), -40.0, places=5)
+    filt.pre_jump_vrel = -1.6
+    self.assertAlmostEqual(filt.conservative_vrel(), -1.6, places=5)
+    filt.pre_jump_vrel = 1.84
+    self.assertAlmostEqual(filt.conservative_vrel(), 0.0, places=5)
 
   def test_lead_drel_and_regression(self):
     self.assertIsNone(lead_drel(0x00))
