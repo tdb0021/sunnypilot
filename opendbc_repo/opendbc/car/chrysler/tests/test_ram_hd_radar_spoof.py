@@ -303,14 +303,10 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertIsNone(lead_drel(0x00))
     self.assertIsNone(lead_drel(0xFE))
     self.assertIsNone(lead_drel(0xFF))
-    self.assertAlmostEqual(lead_drel(3), 3.0 - LEAD_BIAS_M)
-    self.assertAlmostEqual(lead_drel(40), 40.0 - LEAD_BIAS_M)
-    # Live c6d8747d sample: old dRel was ~3 m short of vision. byte7 ~= reported + 3.5.
-    # offset = byte7 - vision dRel, vision dRel = model x - 1.52.
-    reported = (28.5 + 30.5) / 2.0
-    vision = ((33.0 - 1.52) + (34.2 - 1.52)) / 2.0
-    byte7 = reported + 3.5
-    self.assertAlmostEqual(byte7 - vision, LEAD_BIAS_M, places=1)
+    self.assertEqual(LEAD_BIAS_M, 0.0)
+    self.assertAlmostEqual(lead_drel(3), 3.0)
+    self.assertAlmostEqual(lead_drel(40), 40.0)
+    self.assertEqual(lead_drel(0), None)
     samples = deque((i * 0.06, 50.0 - i) for i in range(10))
     self.assertAlmostEqual(vrel_from_window(samples), -1.0 / 0.06, places=5)
     filt = LeadFilter()
@@ -669,6 +665,15 @@ class TestRamHdLeadFallback(unittest.TestCase):
     self.assertFalse(dropped["present"])
     kept = ram_hd_drop_duplicate_lead_two(radar_state.leadOne, farther)
     self.assertTrue(kept["present"])
+
+    # Radar leadOne: a camera leadTwo beyond the vision zone is the same car reading long.
+    radar_one = {"present": True, "dRel": 30.0, "radar": True, "radarTrackId": TRACK_ID}
+    far_camera = {"present": True, "dRel": 38.0, "radar": False, "radarTrackId": -1}
+    self.assertFalse(ram_hd_drop_duplicate_lead_two(radar_one, far_camera)["present"])
+    close_camera = {"present": True, "dRel": 18.0, "radar": False, "radarTrackId": -1}
+    self.assertTrue(ram_hd_drop_duplicate_lead_two(radar_one, close_camera)["present"])
+    # Vision leadOne still keeps a farther second lead.
+    self.assertTrue(ram_hd_drop_duplicate_lead_two(lead_one, farther)["present"])
 
 
 if __name__ == "__main__":

@@ -46,13 +46,9 @@ SPOOF_BUS2_ADDRS = {
 }
 
 DBC_NAME = "chrysler_ram_hd_generated"
-# DAS_4 byte 7 minus vision dRel. Stock-ACC logs were not available here.
-# Live c6d8747d: after the old 3.5 m subtraction, radar leadOne read 28.5-30.5 m
-# while model x was 33.0-34.2 m, so vision dRel (x - 1.52) was 31.5-32.7 m.
-# Mean radar report 29.5 m was 2.6 m short of mean vision dRel 32.1 m.
-# Raw byte7 is therefore about 29.5 + 3.5 = 33.0 m, and
-# offset = byte7 - (model x - RADAR_TO_CAMERA) ~= 33.0 - 32.1 = 0.9 m.
-LEAD_BIAS_M = 0.9
+# Jan 1 drive: raw DAS_4 byte 7 is a median 0.59 m short of the camera.
+# The previous 0.9 m subtraction made radar 1.49 m short, so use the raw distance.
+LEAD_BIAS_M = 0.0
 LEAD_TWO_SAME_M = 5.0
 LEAD_INVALID = (0x00, 0xFE, 0xFF)
 VREL_WINDOW_S = 1.2
@@ -327,12 +323,19 @@ def _lead_field(lead, name, default=None):
 
 
 def ram_hd_drop_duplicate_lead_two(lead_one, lead_two):
-  """Drop leadTwo when it is the same car as leadOne, or the synthetic radar track."""
+  """Drop leadTwo when it is the same car as leadOne, or the synthetic radar track.
+
+  When leadOne is radar-sourced, a leadTwo beyond the vision zone is the camera
+  reading long on that same car. leadTwo inside the vision zone is kept.
+  """
   if not _lead_field(lead_two, "present"):
     return lead_two
   if _lead_field(lead_two, "radarTrackId") == TRACK_ID:
     return {"present": False}
   if _lead_field(lead_one, "present") and abs(float(_lead_field(lead_one, "dRel")) - float(_lead_field(lead_two, "dRel"))) <= LEAD_TWO_SAME_M:
+    return {"present": False}
+  if (_lead_field(lead_one, "present") and _lead_field(lead_one, "radar") and
+      float(_lead_field(lead_two, "dRel")) > RAM_HD_VISION_ENTER_M):
     return {"present": False}
   return lead_two
 

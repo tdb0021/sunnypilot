@@ -151,6 +151,18 @@ class TestRamHdRadarDSchema(unittest.TestCase):
     self.assertTrue(one.present)
     self.assertTrue(two.present)
 
+    # Radar leadOne drops a far camera leadTwo and serializes. A leadTwo inside 21.3 m is kept.
+    rd = self._rd()
+    one, two = self._publish(rd, _SM(_lead(42.0), _lead(50.0)), _radar(40.0, -1.2, True))
+    self.assertTrue(one.present)
+    self.assertTrue(one.radar)
+    self.assertFalse(two.present)
+    rd = self._rd()
+    one, two = self._publish(rd, _SM(_lead(42.0), _lead(18.0)), _radar(40.0, -1.2, True))
+    self.assertTrue(one.present)
+    self.assertTrue(one.radar)
+    self.assertTrue(two.present)
+
 
 if __name__ == "__main__":
   unittest.main()
