@@ -193,7 +193,7 @@ class Controls(ControlsExt):
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
                                             in_buffer, gas_windup_ok, ovs_ref, ovs_release,
                                             pitch=pitch, pose_valid=pose_valid, v_cruise=v_cruise_ms,
-                                            lead_gate=lead_gate, radar_ok=radar_ok))
+                                            lead_gate=lead_gate, radar_ok=radar_ok, fcw=bool(long_plan.fcw)))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

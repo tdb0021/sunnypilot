@@ -475,11 +475,41 @@ class TestChryslerLongitudinal(unittest.TestCase):
       self.assertLessEqual(a[1] - b[1], 2 * step + 0.006)
       self.assertGreaterEqual(b[1], request - 0.004)
 
-    for lead, stopping, accel in ((True, False, request), (False, True, request), (False, False, -1.0)):
+    # Mild lead entry now ramps. Stopping and a hard request still bypass.
+    for lead, stopping, accel in ((False, True, request), (False, False, -1.0), (True, False, -1.2)):
       CI, CC = setup(accel, lead=lead, stopping=stopping)
       first = self._brake_frames(CI, CC, 2)[0][1]
       self.assertAlmostEqual(first, accel, places=2)
       self.assertIsNone(CI.CC.decel_ramp)
+
+  def test_mild_lead_brake_ramps_and_hard_request_bypasses(self):
+    from opendbc.car import DT_CTRL
+    p = CarControllerParams
+    self.assertEqual(p.LEAD_BRAKE_JERK, 1.5)
+    self.assertEqual(p.LEAD_BRAKE_BYPASS_ACCEL, -1.2)
+    vego = 28.0
+    measured = -0.2
+    request = -0.8
+    CI, CC = self._long_ci(vego)
+    CI.CS.out.aEgo = measured
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = request
+    seq = self._brake_frames(CI, CC, 80)
+    step = p.LEAD_BRAKE_JERK * DT_CTRL
+    start = min(max(measured, p.COAST_BRAKE_ACCEL), 0.0)
+    self.assertGreater(seq[0][1], request + 0.05)
+    self.assertAlmostEqual(seq[0][1], start - step, delta=0.01)
+    for a, b in zip(seq, seq[1:], strict=False):
+      self.assertLessEqual(a[1] - b[1], 2 * step + 0.01)
+    self.assertAlmostEqual(seq[-1][1], request, delta=0.02)
+
+    CI, CC = self._long_ci(vego)
+    CI.CS.out.aEgo = measured
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = -1.3
+    first = self._brake_frames(CI, CC, 2)[0][1]
+    self.assertAlmostEqual(first, -1.3, places=2)
+    self.assertIsNone(CI.CC.decel_ramp)
 
   def test_brake_mode_has_hysteresis(self):
     p = CarControllerParams

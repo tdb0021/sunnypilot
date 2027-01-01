@@ -176,6 +176,43 @@ class TestRamHdRadarInterface(unittest.TestCase):
     dropped = RI.update([(180_000_000, [self._das4(packer, 3, 40)])])
     self.assertEqual(list(dropped.points), [])
 
+  def test_range_rate_constant_closing_jump_and_handover(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    filt = LeadFilter()
+    # 1 m quantized range closing at 2 m/s, sampled at 16.67 Hz.
+    v = 0.0
+    d = 40.0
+    t = 0.0
+    for _ in range(30):
+      t += 0.06
+      d -= 2.0 * 0.06
+      v = filt.update(t, float(int(d)))
+    self.assertAlmostEqual(v, -2.0, delta=0.3)
+
+    before = v
+    v = filt.update(t + 0.06, float(int(d)) - 8.0)
+    self.assertEqual(len(filt.samples), 1)
+    self.assertEqual(v, 0.0)
+    self.assertNotAlmostEqual(before, v)
+
+    sel = RamHdLeadSelector()
+    vision = _lead(32.0, v_rel=-0.4)
+    radar = _lead(32.2, v_rel=-2.0, radar=True)
+    radar["vLead"] = 25.0 - 2.0
+    radar["vLeadK"] = radar["vLead"]
+    first = ram_hd_fuse_lead(vision, radar, sel, dt=0.05)
+    # Handover blends from vision toward radar. The first step is one blend increment, not a jump to radar.
+    self.assertGreater(first["vRel"], -2.0)
+    self.assertLess(first["vRel"], -0.4)
+    prev = first["vRel"]
+    for _ in range(12):
+      out = ram_hd_fuse_lead(vision, radar, sel, dt=0.05)
+      self.assertLessEqual(abs(out["vRel"] - prev), 0.2)
+      prev = out["vRel"]
+    self.assertAlmostEqual(prev, -2.0, delta=0.05)
+    self.assertAlmostEqual(out["vLead"], 25.0 - 2.0, places=5)
+    self.assertAlmostEqual(out["aLeadK"], vision["aLeadK"])
+
   def test_lead_drel_and_regression(self):
     self.assertIsNone(lead_drel(0x00))
     self.assertIsNone(lead_drel(0xFE))
@@ -383,7 +420,7 @@ class TestRamHdLeadFallback(unittest.TestCase):
         self.assertLessEqual(abs(last["dRel"] - prev), abs(30.0 - 28.0) + 1e-6)
       prev = last["dRel"]
     self.assertAlmostEqual(last["dRel"], 30.0, places=3)
-    self.assertAlmostEqual(last["vRel"], -1.1)
+    self.assertAlmostEqual(last["vRel"], -5.0)
     self.assertAlmostEqual(last["aLeadK"], -0.4)
     self.assertTrue(last["radar"])
 

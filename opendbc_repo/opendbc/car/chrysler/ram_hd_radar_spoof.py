@@ -55,7 +55,8 @@ DBC_NAME = "chrysler_ram_hd_generated"
 LEAD_BIAS_M = 0.9
 LEAD_TWO_SAME_M = 5.0
 LEAD_INVALID = (0x00, 0xFE, 0xFF)
-VREL_WINDOW_S = 1.0
+VREL_WINDOW_S = 1.2
+VREL_JUMP_M = 5.0
 DAS_4_HZ = 16.67
 TRACK_ID = 1
 
@@ -348,6 +349,8 @@ class LeadFilter:
   samples: deque[tuple[float, float]] = field(default_factory=lambda: deque())
 
   def update(self, t: float, d_rel: float) -> float:
+    if self.samples and abs(d_rel - self.samples[-1][1]) > VREL_JUMP_M:
+      self.samples.clear()
     self.samples.append((t, d_rel))
     while self.samples and (t - self.samples[0][0]) > VREL_WINDOW_S:
       self.samples.popleft()
@@ -520,8 +523,10 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
   No radar track: vision (or empty). No vision lead: radar alone.
   Closer than the vision zone (not prefer_radar): vision unchanged.
   prefer_radar and ranges agree within 5 m: dRel blended with a weight that
-  rate-limits over 0.5 s; vRel / vLead / vLeadK / aLeadK / yRel from vision.
-  Not agree: never blend; radar if prefer_radar else vision.
+  rate-limits over 0.5 s. vRel / vLead / vLeadK blend from vision toward the
+  radar range rate with that same weight. aLeadK and yRel stay on vision.
+  Not agree: dRel is radar, never blended; speed still blends so the handover
+  does not step. Vision remains the sole source inside the vision zone.
   """
   if radar is None:
     selector.reset()
@@ -530,6 +535,7 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
     out = dict(radar)
     out["present"] = True
     out["radar"] = True
+    # Radar-only: speed comes from the range-rate estimate already on the track.
     return out
 
   radar_d = float(radar["dRel"])
@@ -539,27 +545,31 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
     return dict(vision)
 
   agree = abs(radar_d - vision_d) <= RAM_HD_RANGE_AGREE_M
-  if not agree:
-    out = dict(radar)
-    out["present"] = True
-    out["radar"] = True
-    return out
-
-  # Radar range is the better distance once bias is removed. Radar vRel is noisy
-  # (1 m quantization, 16.67 Hz), so closing speed and lead accel stay on vision.
   weight = selector.step_weight(ram_hd_radar_blend_weight(radar_d), dt)
-  out = dict(radar)
-  out["dRel"] = (1.0 - weight) * vision_d + weight * radar_d
-  out["vRel"] = float(vision["vRel"])
-  out["vLead"] = float(vision["vLead"])
-  out["vLeadK"] = float(vision["vLeadK"])
+  if agree:
+    out = dict(radar)
+    out["dRel"] = (1.0 - weight) * vision_d + weight * radar_d
+  else:
+    out = dict(radar)
+    out["dRel"] = radar_d
+  _blend_radar_speed(out, vision, radar, weight)
+  # aLeadK stays on vision while a camera lead is present. A range-rate accel from 1 m steps
+  # is not clearly better, so the conservative choice is the vision lead accel.
   out["aLeadK"] = float(vision["aLeadK"])
   out["aLeadTau"] = float(vision.get("aLeadTau", radar.get("aLeadTau", 0.3)))
   out["yRel"] = float(vision["yRel"])
-  out["modelProb"] = float(vision.get("modelProb", RAM_HD_RADAR_MODEL_PROB))
   out["present"] = True
   out["radar"] = True
   return out
+
+
+def _blend_radar_speed(out: dict, vision: dict, radar: dict, weight: float) -> None:
+  """Blend vision vRel toward the radar range rate with the same weight as dRel."""
+  v_ego = float(radar["vLead"]) - float(radar["vRel"])
+  v_rel = (1.0 - weight) * float(vision["vRel"]) + weight * float(radar["vRel"])
+  out["vRel"] = v_rel
+  out["vLead"] = v_ego + v_rel
+  out["vLeadK"] = v_ego + v_rel
 
 
 def driver_button_pressed(real: dict) -> bool:

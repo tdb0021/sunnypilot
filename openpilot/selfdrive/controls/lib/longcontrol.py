@@ -10,6 +10,15 @@ from openpilot.sunnypilot.selfdrive.controls.lib.grade_ff import GradeFF, ram_hd
 from opendbc.car.chrysler.values import CarControllerParams
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
+# Ram HD lead approach: PI must not enter friction braking while the planner is still above brake entry.
+RAM_HD_LEAD_PI_FLOOR = -0.65
+RAM_HD_BRAKE_I_MIN = -0.10
+
+
+def _ram_hd_long(CP) -> bool:
+  return bool(getattr(CP, "openpilotLongitudinalControl", False) and getattr(CP, "brand", None) == "chrysler"
+              and getattr(CP, "carFingerprint", None) == "RAM_HD_5TH_GEN")
+
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
@@ -60,11 +69,14 @@ class LongControl:
     self.grade_ff = GradeFF(dt=DT_CTRL)
     self.last_grade_ff = 0.0
     self._grade_ff_log_t = 0.0
+    # True while the last Ram HD command was in friction-brake mode (entered at -0.70, left at -0.30).
+    self.esp_brake = False
 
   def reset(self):
     self.pid.reset()
     self.ovs_brake = False
     self.no_lead_prev = False
+    self.esp_brake = False
     # Pitch filter is cleared on disengage; the applied FF itself ramps to 0 in GradeFF.update.
 
   def _grade_ff(self, active, CS, pitch, pose_valid, pid_state, v_cruise, lead_gate, radar_ok):
@@ -91,7 +103,7 @@ class LongControl:
 
   def update(self, active, CS, a_target, should_stop, accel_limits, in_buffer=False, gas_windup_ok=False,
              ovs_ref=None, ovs_release=False, pitch=None, pose_valid=False, v_cruise=None,
-             lead_gate=False, radar_ok=True):
+             lead_gate=False, radar_ok=True, fcw=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
@@ -142,6 +154,8 @@ class LongControl:
       else:
         output_accel = self.pid.update(error, speed=CS.vEgo,
                                        feedforward=a_target + a_grade)
+        if _ram_hd_long(self.CP) and not fcw and not should_stop:
+          output_accel = self._ram_hd_lead_brake_limits(output_accel, a_target, accel_limits)
 
       released = False
       if self.ovs_brake:
@@ -164,6 +178,26 @@ class LongControl:
           self.pid.i += slewed - output_accel  # keep the integrator equal to what was sent
           output_accel = slewed
       self.no_lead_prev = no_lead
+      if _ram_hd_long(self.CP):
+        if output_accel <= CarControllerParams.BRAKE_ENTER_ACCEL:
+          self.esp_brake = True
+        elif output_accel >= CarControllerParams.BRAKE_EXIT_ACCEL:
+          self.esp_brake = False
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel
+
+  def _ram_hd_lead_brake_limits(self, output_accel, a_target, accel_limits):
+    """Keep a mild planner request from entering the friction brake on PI windup alone."""
+    if self.esp_brake:
+      if self.pid.i < RAM_HD_BRAKE_I_MIN:
+        self.pid.i = RAM_HD_BRAKE_I_MIN
+        output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+      return output_accel
+    if a_target <= CarControllerParams.BRAKE_ENTER_ACCEL:
+      return output_accel
+    i_min = RAM_HD_LEAD_PI_FLOOR - self.pid.p - self.pid.d - self.pid.f
+    if self.pid.i < i_min:
+      self.pid.i = i_min
+    output_accel = float(np.clip(self.pid.p + self.pid.i + self.pid.d + self.pid.f, accel_limits[0], accel_limits[1]))
+    return max(output_accel, RAM_HD_LEAD_PI_FLOOR)
