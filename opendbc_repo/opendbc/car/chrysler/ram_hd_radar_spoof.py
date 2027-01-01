@@ -350,6 +350,8 @@ def vrel_from_window(samples: deque[tuple[float, float]]) -> float:
 class LeadFilter:
   samples: deque[tuple[float, float]] = field(default_factory=lambda: deque())
   last_vrel: float | None = None
+  jumped: bool = False
+  pre_jump_vrel: float | None = None
 
   def ready(self) -> bool:
     if len(self.samples) < VREL_MIN_SAMPLES:
@@ -357,20 +359,42 @@ class LeadFilter:
     return (self.samples[-1][0] - self.samples[0][0]) >= VREL_MIN_SPAN_S
 
   def update(self, t: float, d_rel: float) -> float | None:
-    """Range rate once the window is long enough. None means do not publish a new radar speed."""
+    """Range rate once the window is long enough. None means the radar speed is still warming up."""
     if self.samples and abs(d_rel - self.samples[-1][1]) > VREL_JUMP_M:
+      # New target. Drop the previous car's samples and do not keep its speed as a valid estimate.
       self.samples.clear()
+      self.pre_jump_vrel = self.last_vrel
+      self.last_vrel = None
+      self.jumped = True
     self.samples.append((t, d_rel))
     while self.samples and (t - self.samples[0][0]) > VREL_WINDOW_S:
       self.samples.popleft()
     if not self.ready():
       return None
     self.last_vrel = vrel_from_window(self.samples)
+    self.jumped = False
+    self.pre_jump_vrel = None
     return self.last_vrel
+
+  def conservative_vrel(self) -> float:
+    """Radar-only warm-up speed. Never the previous target's raw speed."""
+    if self.jumped:
+      # More closing of the old estimate and 0. A previous opening speed becomes 0.
+      prev = 0.0 if self.pre_jump_vrel is None else self.pre_jump_vrel
+      return min(prev, 0.0)
+    if len(self.samples) >= 2:
+      t0, d0 = self.samples[0]
+      t1, d1 = self.samples[-1]
+      dt = t1 - t0
+      if dt > 1e-3:
+        return min(0.0, (d1 - d0) / dt)
+    return 0.0
 
   def reset(self) -> None:
     self.samples.clear()
     self.last_vrel = None
+    self.jumped = False
+    self.pre_jump_vrel = None
 
 
 @dataclass
@@ -550,14 +574,10 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
     out = dict(radar)
     out["present"] = True
     out["radar"] = True
-    # Radar-only: hold the last valid range rate until a new estimate is ready. Never publish 0 by default.
+    # Radar-only warm-up: the interface already published a conservative speed for this target.
+    # Do not substitute a speed held from a previous target.
     if radar.get("vRelValid", True):
       selector.last_vrel = float(radar["vRel"])
-    elif selector.last_vrel is not None:
-      v_ego = float(radar["vLead"]) - float(radar["vRel"])
-      out["vRel"] = selector.last_vrel
-      out["vLead"] = v_ego + selector.last_vrel
-      out["vLeadK"] = v_ego + selector.last_vrel
     return out
 
   radar_d = float(radar["dRel"])
@@ -574,7 +594,7 @@ def ram_hd_fuse_lead(vision: dict | None, radar: dict | None, selector: RamHdLea
   else:
     out = dict(radar)
     out["dRel"] = radar_d
-  # Until the range-rate window is ready, speed stays on vision. Distance can still follow radar.
+  # Warm-up after start or a jump: radar speed is invalid, so a vision lead keeps its own vRel.
   speed_weight = weight if radar.get("vRelValid", True) else 0.0
   if radar.get("vRelValid", True):
     selector.last_vrel = float(radar["vRel"])

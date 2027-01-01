@@ -527,6 +527,22 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertAlmostEqual(first, -0.8, places=2)
     self.assertIsNone(CI.CC.decel_ramp)
 
+    # FCW comes from CarControlSP. A mild lead command must not ramp while FCW is set.
+    CI, CC = self._long_ci(vego)
+    CI.CS.out.aEgo = measured
+    CC.hudControl.leadVisible = True
+    CC.actuators.accel = -0.8
+    fcw_plan = structs.CarControlSP(aTarget=-0.8, fcw=True)
+    first = None
+    for _ in range(2):
+      _, sends = CI.apply(CC.as_reader(), fcw_plan, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x1F4 and first is None:
+          raw_decel = ((dat[2] & 0x0F) << 8) | dat[3]
+          first = raw_decel * 0.004885 - 16.0
+    self.assertAlmostEqual(first, -0.8, places=2)
+    self.assertIsNone(CI.CC.decel_ramp)
+
   def test_brake_mode_has_hysteresis(self):
     p = CarControllerParams
     self.assertEqual(p.COAST_BRAKE_ACCEL, -0.7)

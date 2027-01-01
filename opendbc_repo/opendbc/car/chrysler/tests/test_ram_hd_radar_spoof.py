@@ -189,13 +189,11 @@ class TestRamHdRadarInterface(unittest.TestCase):
       v = filt.update(t, float(int(d)))
     self.assertAlmostEqual(v, -2.0, delta=0.3)
 
-    before = v
     v = filt.update(t + 0.06, float(int(d)) - 8.0)
     self.assertEqual(len(filt.samples), 1)
     self.assertIsNone(v)
-    self.assertIsNotNone(filt.last_vrel)
-    self.assertAlmostEqual(filt.last_vrel, before, places=5)
-    self.assertNotEqual(filt.last_vrel, 0.0)
+    self.assertIsNone(filt.last_vrel)
+    self.assertTrue(filt.jumped)
 
     sel = RamHdLeadSelector()
     vision = _lead(32.0, v_rel=-0.4)
@@ -233,28 +231,51 @@ class TestRamHdRadarInterface(unittest.TestCase):
     self.assertAlmostEqual(out["vRel"], -1.6, places=5)
     self.assertNotEqual(out["vRel"], 0.0)
 
-    # After a valid estimate, a jump holds that estimate instead of dropping to 0.
+    # Jump with vision: radar speed is invalid, fusion keeps the camera speed, not the previous car.
     filt = LeadFilter()
     t = 0.0
     d = 40.0
     est = None
     for _ in range(16):
       t += 0.06
-      d -= 1.7 * 0.06
+      d += 1.84 * 0.06
       est = filt.update(t, float(int(d)))
     self.assertIsNotNone(est)
-    self.assertLess(est, -1.0)
-    held = filt.last_vrel
+    self.assertGreater(est, 1.0)
     self.assertIsNone(filt.update(t + 0.06, float(int(d)) - 8.0))
-    self.assertAlmostEqual(filt.last_vrel, held, places=5)
+    self.assertIsNone(filt.last_vrel)
+    vision = _lead(32.0, v_rel=-1.6)
+    radar = _lead(24.0, v_rel=filt.conservative_vrel(), radar=True)
+    radar["vRelValid"] = False
+    radar["vLead"] = 25.0 + radar["vRel"]
+    jumped = ram_hd_fuse_lead(vision, radar, RamHdLeadSelector(), dt=0.05)
+    self.assertAlmostEqual(jumped["vRel"], -1.6, places=5)
+    self.assertNotAlmostEqual(jumped["vRel"], est, places=2)
 
-    radar_only = _lead(30.0, v_rel=0.0, radar=True)
+    # Jump with no vision: more closing of the previous estimate and 0, never the previous opening speed.
+    self.assertAlmostEqual(filt.conservative_vrel(), 0.0, places=5)
+    radar_only = _lead(24.0, v_rel=filt.conservative_vrel(), radar=True)
     radar_only["vRelValid"] = False
-    radar_only["vLead"] = 25.0
-    sel.last_vrel = held
-    held_out = ram_hd_fuse_lead(None, radar_only, sel, dt=0.05)
-    self.assertAlmostEqual(held_out["vRel"], held, places=5)
-    self.assertNotEqual(held_out["vRel"], 0.0)
+    radar_only["vLead"] = 25.0 + radar_only["vRel"]
+    only = ram_hd_fuse_lead(None, radar_only, RamHdLeadSelector(), dt=0.05)
+    self.assertAlmostEqual(only["vRel"], 0.0, places=5)
+    self.assertLess(only["vRel"], est)
+
+  def test_radar_only_start_uses_a_conservative_closing_speed(self):
+    from opendbc.car.chrysler.ram_hd_radar_spoof import RamHdLeadSelector, ram_hd_fuse_lead
+    filt = LeadFilter()
+    self.assertIsNone(filt.update(0.00, 40.0))
+    self.assertEqual(filt.conservative_vrel(), 0.0)
+    self.assertIsNone(filt.update(0.06, 38.8))
+    # Two samples closing at 20 m/s over 0.06 s. Conservative speed is the closing diff, not a stale hold.
+    self.assertAlmostEqual(filt.conservative_vrel(), min(0.0, (38.8 - 40.0) / 0.06), places=5)
+    self.assertLess(filt.conservative_vrel(), 0.0)
+    radar = _lead(38.8, v_rel=filt.conservative_vrel(), radar=True)
+    radar["vRelValid"] = False
+    radar["vLead"] = 25.0 + radar["vRel"]
+    out = ram_hd_fuse_lead(None, radar, RamHdLeadSelector(), dt=0.05)
+    self.assertAlmostEqual(out["vRel"], filt.conservative_vrel(), places=5)
+    self.assertLess(out["vRel"], 0.0)
 
   def test_lead_drel_and_regression(self):
     self.assertIsNone(lead_drel(0x00))

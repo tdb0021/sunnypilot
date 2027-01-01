@@ -544,7 +544,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         # A mild lead entry ramps at 1.5 m/s^3 from the brake-entry threshold, not from aEgo.
         # Command <= -1.2, plan <= -1.0, stopping, FCW and the stop hold bypass the ramp.
         set_speed = CC.hudControl.setSpeed
-        fcw = bool(getattr(CC, "fcw", False))
+        fcw = bool(getattr(CC_SP, "fcw", False))
         a_target = float(getattr(CC_SP, "aTarget", 0.0))
         lead_ramp = (self.CP.carFingerprint in RAM_HD and CC.hudControl.leadVisible and
                      not stopping and not fcw and not self.stop_hold and not self.gov and

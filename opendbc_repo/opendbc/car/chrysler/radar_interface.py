@@ -106,12 +106,10 @@ class RadarInterface(RadarInterfaceBase):
     pt.dRel = d_rel
     pt.yRel = 0.0
     estimate = self.lead_filter.update(self.radar_time, d_rel)
-    # measured False means the range rate is not ready and there is no previous estimate to hold.
-    speed_valid = estimate is not None or self.lead_filter.last_vrel is not None
-    if estimate is not None:
-      pt.vRel = estimate
-    elif self.lead_filter.last_vrel is not None:
-      pt.vRel = self.lead_filter.last_vrel
+    # measured False during warm-up after track start or a jump. Fusion then uses vision when it has a lead.
+    # The published vRel is only the radar-only conservative fallback, never the previous target's speed.
+    speed_valid = estimate is not None
+    pt.vRel = estimate if estimate is not None else self.lead_filter.conservative_vrel()
     # measured lives in the deprecated RadarPoint group on this release schema
     try:
       pt.measured = speed_valid

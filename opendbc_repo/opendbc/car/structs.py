@@ -146,6 +146,7 @@ class CarControlSP:
   intelligentCruiseButtonManagement: 'IntelligentCruiseButtonManagement' = field(default_factory=lambda: IntelligentCruiseButtonManagement())
   irrelevantLead: bool = False
   aTarget: float = 0.0
+  fcw: bool = False
 
   @auto_dataclass
   class Param:
