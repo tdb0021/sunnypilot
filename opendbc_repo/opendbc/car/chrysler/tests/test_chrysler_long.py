@@ -59,17 +59,21 @@ class TestChryslerLongitudinal(unittest.TestCase):
     line_cap = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
     for candidate in (CAR.RAM_1500_5TH_GEN, CAR.RAM_HD_5TH_GEN):
       CP, CP_SP = _params(candidate, alpha_long=True)
-      caps = {v: CarInterface.get_pid_accel_limits(CP, CP_SP, v, 25.)[1] for v in (0., 3., 6., 9.7, 13.4, 20., 30.)}
-      self.assertAlmostEqual(caps[0.], p.LAUNCH_ACCEL_MAX[0])
-      self.assertAlmostEqual(caps[6.], p.LAUNCH_ACCEL_MAX[0])
-      self.assertTrue(line_cap < caps[9.7] < caps[6.])
-      # above 30 mph (13.4 m/s) nothing changes
-      for v in (13.4, 20., 30.):
+      self.assertEqual(p.LAUNCH_ACCEL_MAX, [0.85, 0.85, 0.945])
+      caps = {v: CarInterface.get_pid_accel_limits(CP, CP_SP, v, 25.)[1] for v in (0., 3., 6., 10., 13.4, 20.)}
+      self.assertAlmostEqual(caps[0.], 0.85)
+      self.assertAlmostEqual(caps[3.], 0.85)
+      self.assertAlmostEqual(caps[6.], 0.85)
+      self.assertAlmostEqual(caps[10.], float(np.interp(10., p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
+      self.assertLess(caps[10.], line_cap)
+      # At and above 13.4 m/s the line cap is unchanged.
+      for v in (13.4, 20.):
         self.assertAlmostEqual(caps[v], line_cap)
-      # monotone fade and torque at the cap stays well under the command cap
-      for v in np.linspace(0., 14., 29):
+      # Below 13.4 the table is used directly, including values under the line cap.
+      for v in np.linspace(0., 13.3, 28):
         cap = CarInterface.get_pid_accel_limits(CP, CP_SP, float(v), 25.)[1]
-        self.assertGreaterEqual(cap, line_cap - 1e-9)
+        self.assertAlmostEqual(cap, float(np.interp(float(v), p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
+        self.assertLessEqual(cap, line_cap + 1e-9)
         self.assertLess(torque_base(float(v)) + torque_gain(float(v)) * cap, 0.55 * p.MAX_TORQUE_CMD)
       # off without openpilot long
       CP, CP_SP = _params(candidate, alpha_long=False)

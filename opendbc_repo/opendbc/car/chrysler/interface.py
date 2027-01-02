@@ -44,13 +44,15 @@ class CarInterface(CarInterfaceBase):
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
     p = CarControllerParams
     if CP.openpilotLongitudinalControl:
-      # The PI output is capped at the old straight-line cap (720 Nm on 200 + 550 * accel, 0.945 m/s^2) at
-      # every speed, so a higher planner accel only winds LongControl's integrator into that clip.
-      # Launch: below 30 mph (13.4 m/s) the cap is raised to LAUNCH_ACCEL_MAX (1.4 m/s^2 to 6 m/s, fading
-      # linearly to the line cap at 13.4 m/s), because the speed-based torque map needs far less than 720 Nm
-      # there (192-358 Nm at the cap). Above 30 mph the line cap is unchanged. Braking min is unchanged.
-      accel_max = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
-      accel_max = max(accel_max, float(np.interp(current_speed, p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
+      # The PI output is capped at the old straight-line cap (720 Nm on 200 + 550 * accel, 0.945 m/s^2)
+      # above 30 mph (13.4 m/s). Below that, the low-speed torque map overdelivers, so the cap is
+      # LAUNCH_ACCEL_MAX directly (0.85 m/s^2 to 6 m/s, fading to 0.945 at 13.4 m/s). Do not take
+      # max() with the line cap there: that would ignore the lower launch values. Braking min is unchanged.
+      line_cap = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
+      if current_speed < p.LAUNCH_ACCEL_BP[-1]:
+        accel_max = float(np.interp(current_speed, p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX))
+      else:
+        accel_max = line_cap
       return p.ACCEL_MIN, accel_max
     return p.ACCEL_MIN, p.ACCEL_MAX
 
@@ -140,7 +142,7 @@ class CarInterface(CarInterfaceBase):
         # 0.5 s is still a guess for Cummins turbo lag. The torque map is the speed-based fit in values.py
         # (TORQUE_BASE + TORQUE_GAIN * accel). ki is 0.3 so a speed error can add torque.
         # get_pid_accel_limits caps the PI output: the old 720 Nm straight line (0.945 m/s^2) above 30 mph,
-        # raised below 30 mph by LAUNCH_ACCEL_MAX.
+        # and LAUNCH_ACCEL_MAX below 30 mph.
         # Stops are held by the friction brake request down to 0 (no low-speed handback). The stock
         # standstill bits are never sent.
         ret.longitudinalActuatorDelay = 0.5
