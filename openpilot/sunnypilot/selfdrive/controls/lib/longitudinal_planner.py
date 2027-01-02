@@ -45,7 +45,7 @@ class LongitudinalPlannerSP:
     self.e2e_alerts_helper = E2EAlertsHelper()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
     self.no_lead_buffer = is_ram_hd_long(CP)
-    # Ram HD: no 6 m stop distance while moving (full 6 m at a stop). The planner shares its MPC with this class.
+    # Ram HD: no stop distance while moving (full 4.5 m at a stop). The planner shares its MPC with this class.
     mpc.fade_stop_distance = is_ram_hd_long(CP)
     self.gps_long = None
     if is_ram_hd_long(CP):

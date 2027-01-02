@@ -56,10 +56,12 @@ COMFORT_BRAKE = 2.0
 # Baked into the generated solver (get_safe_obstacle_distance in gen_long_ocp), so do not change it
 # without regenerating c_generated_code. Moving-speed fade: see get_stop_distance / update.
 STOP_DISTANCE = 6.0
-# Ram HD: the stop distance fades from the full STOP_DISTANCE at or below the first speed to 0 m at or
+# Ram HD stopped gap. The compiled solver still uses STOP_DISTANCE, so the runtime shift is STOP_DISTANCE - sd.
+RAM_HD_STOP_DISTANCE = 4.5
+# Ram HD: the stop distance fades from the full Ram HD stop distance at or below the first speed to 0 m at or
 # above the second, so the follow distance while moving is T_FOLLOW * v + v^2 / (2 * COMFORT_BRAKE)
 # (+ the lead's stopped-equivalence, as before). The speed that counts is the slower of the ego and the
-# lead, per MPC node, so a stopped (or about to stop) lead always keeps the full STOP_DISTANCE no matter how
+# lead, per MPC node, so a stopped (or about to stop) lead always keeps the full Ram HD stop distance no matter how
 # fast the ego is still going, and a launch (ego near 0) keeps it too. Linear, so the desired distance is
 # continuous and for a moving lead still increases with ego speed.
 STOP_DISTANCE_FADE_V = (2.0, 5.0)  # m/s
@@ -96,12 +98,12 @@ def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
 def get_safe_obstacle_distance(v_ego, t_follow, stop_distance=STOP_DISTANCE):
   return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + stop_distance
 
-def get_stop_distance(v_ego, v_lead=np.inf):
-  """Effective stop distance: the full STOP_DISTANCE unless both ego and lead are moving, fading to 0 m by 5 m/s."""
+def get_stop_distance(v_ego, v_lead=np.inf, stop_distance=STOP_DISTANCE):
+  """Effective stop distance: the full stop distance unless both ego and lead are moving, fading to 0 m by 5 m/s."""
   v_fade = np.minimum(v_ego, v_lead)
-  return STOP_DISTANCE * np.interp(v_fade, STOP_DISTANCE_FADE_V, [1.0, 0.0])
+  return stop_distance * np.interp(v_fade, STOP_DISTANCE_FADE_V, [1.0, 0.0])
 
-def get_stop_distance_params(v_ego, v_lead, t_follow, danger_factor=LEAD_DANGER_FACTOR):
+def get_stop_distance_params(v_ego, v_lead, t_follow, danger_factor=LEAD_DANGER_FACTOR, stop_distance=STOP_DISTANCE):
   """Runtime parameters that give the compiled solver a speed-dependent stop distance.
 
   The solver's desired distance is S(v) + STOP_DISTANCE with S = v^2 / (2 * COMFORT_BRAKE) + t_follow * v,
@@ -110,11 +112,12 @@ def get_stop_distance_params(v_ego, v_lead, t_follow, danger_factor=LEAD_DANGER_
   danger factor, which gives (x_obstacle + shift) - x_ego - (S + STOP_DISTANCE) = x_obstacle - x_ego - (S + sd)
   and the same for the danger-zone limit with danger_factor * (S + sd). v_ego is the predicted ego speed
   at each node (the previous solution) and v_lead the lead's speed at each node, so a stop keeps the full
-  STOP_DISTANCE at its end.
+  stop distance at its end. Ram HD passes stop_distance=RAM_HD_STOP_DISTANCE, so a stop shifts by at least
+  STOP_DISTANCE - RAM_HD_STOP_DISTANCE.
   Returns (shift, danger_factor) arrays.
   """
   v = np.clip(np.asarray(v_ego, dtype=float), 0.0, None)
-  sd = get_stop_distance(v, np.clip(np.asarray(v_lead, dtype=float), 0.0, None))
+  sd = get_stop_distance(v, np.clip(np.asarray(v_lead, dtype=float), 0.0, None), stop_distance)
   shift = STOP_DISTANCE - sd
   s = get_safe_obstacle_distance(v, t_follow, 0.0)
   factor = (danger_factor * (s + sd) + shift) / (s + STOP_DISTANCE)
@@ -354,7 +357,8 @@ class LongitudinalMpc:
 
       # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
       x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
-      d_hi, d_lo = (STOP_DISTANCE + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
+      stop_d = RAM_HD_STOP_DISTANCE if self.fade_stop_distance else STOP_DISTANCE
+      d_hi, d_lo = (stop_d + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
       w = np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0])
 
       x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor(lead_xv[:, 1])
@@ -393,11 +397,11 @@ class LongitudinalMpc:
     self.params[:,5] = LEAD_DANGER_FACTOR
     if self.fade_stop_distance:
       # Predicted ego speed per node: the previous solution, with the current speed at node 0.
-      # After a reset the solution is all zeros, which gives the full STOP_DISTANCE (old behavior).
+      # After a reset the solution is all zeros, which gives the full Ram HD stop distance.
       v_pred = np.array(self.x_sol[:,1])
       v_pred[0] = self.x0[1]
       v_lead = np.where(x_obstacles[:,0] <= x_obstacles[:,1], lead_xv_0[:,1], lead_xv_1[:,1])  # the obstacle's lead
-      shift, self.params[:,5] = get_stop_distance_params(v_pred, v_lead, t_follow)
+      shift, self.params[:,5] = get_stop_distance_params(v_pred, v_lead, t_follow, stop_distance=RAM_HD_STOP_DISTANCE)
       self.params[:,2] += shift
 
     self.run()

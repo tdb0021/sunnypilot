@@ -6,7 +6,7 @@ from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (LongitudinalMpc, T_IDXS, STOP_DISTANCE, STOP_DISTANCE_FADE_V, LEAD_DANGER_FACTOR,
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (LongitudinalMpc, T_IDXS, STOP_DISTANCE, RAM_HD_STOP_DISTANCE, STOP_DISTANCE_FADE_V, LEAD_DANGER_FACTOR,
                                                                             get_T_FOLLOW, get_safe_obstacle_distance, get_stop_distance,
                                                                             get_stop_distance_params)
 
@@ -45,23 +45,26 @@ def simulate(fade, personality, v0, gap0, lead_speed, t_end, lag=0.3):
 class TestStopDistanceFade(OpenpilotTestCase):
   def test_fade_shape(self):
     v0, v1 = STOP_DISTANCE_FADE_V
-    assert get_stop_distance(0.0) == STOP_DISTANCE
-    assert get_stop_distance(v0) == STOP_DISTANCE
-    assert get_stop_distance(v1) == 0.0
-    assert get_stop_distance(40.0) == 0.0
-    assert abs(get_stop_distance((v0 + v1) / 2) - STOP_DISTANCE / 2) < 1e-9
+    assert get_stop_distance(0.0, stop_distance=RAM_HD_STOP_DISTANCE) == RAM_HD_STOP_DISTANCE
+    assert get_stop_distance(v0, stop_distance=RAM_HD_STOP_DISTANCE) == RAM_HD_STOP_DISTANCE
+    assert get_stop_distance(v1, stop_distance=RAM_HD_STOP_DISTANCE) == 0.0
+    assert get_stop_distance(40.0, stop_distance=RAM_HD_STOP_DISTANCE) == 0.0
+    assert abs(get_stop_distance((v0 + v1) / 2, stop_distance=RAM_HD_STOP_DISTANCE) - RAM_HD_STOP_DISTANCE / 2) < 1e-9
     # a stopped lead keeps the full distance at any ego speed, and a stopped ego with any lead speed
-    assert get_stop_distance(30.0, 0.0) == STOP_DISTANCE
-    assert get_stop_distance(0.0, 30.0) == STOP_DISTANCE
+    assert get_stop_distance(30.0, 0.0, stop_distance=RAM_HD_STOP_DISTANCE) == RAM_HD_STOP_DISTANCE
+    assert get_stop_distance(0.0, 30.0, stop_distance=RAM_HD_STOP_DISTANCE) == RAM_HD_STOP_DISTANCE
+    # non-Ram-HD helper default stays the compiled 6 m
+    assert get_stop_distance(0.0) == STOP_DISTANCE
     v = np.linspace(0, 20, 2001)
-    assert np.all(np.diff(get_stop_distance(v, v)) <= 1e-12)  # never grows with speed
-    assert np.max(np.abs(np.diff(get_stop_distance(v, v)))) < 0.01 * STOP_DISTANCE  # continuous
+    sd = get_stop_distance(v, v, stop_distance=RAM_HD_STOP_DISTANCE)
+    assert np.all(np.diff(sd) <= 1e-12)  # never grows with speed
+    assert np.max(np.abs(np.diff(sd))) < 0.01 * RAM_HD_STOP_DISTANCE  # continuous
 
   def test_desired_distance_monotonic_in_speed(self):
     # moving lead: the effective desired distance (ego == lead speed) must not shrink as speed rises (2 m/s up)
     v = np.linspace(STOP_DISTANCE_FADE_V[0], 40, 4000)
     for p in PERSONALITIES:
-      d = get_safe_obstacle_distance(v, get_T_FOLLOW(p), get_stop_distance(v, v))
+      d = get_safe_obstacle_distance(v, get_T_FOLLOW(p), get_stop_distance(v, v, stop_distance=RAM_HD_STOP_DISTANCE))
       assert np.all(np.diff(d) > 0), p
 
   def test_params_reproduce_effective_distance(self):
@@ -71,17 +74,22 @@ class TestStopDistanceFade(OpenpilotTestCase):
       t_follow = get_T_FOLLOW(p)
       for v_ego in (0.0, 1.0, 2.0, 3.0, 4.5, 5.0, 12.0, 30.0):
         for v_lead in (0.0, 1.0, 3.0, 5.0, 25.0):
-          shift, factor = get_stop_distance_params(np.array([v_ego]), np.array([v_lead]), t_follow)
-          sd = get_stop_distance(v_ego, v_lead)
+          shift, factor = get_stop_distance_params(np.array([v_ego]), np.array([v_lead]), t_follow, stop_distance=RAM_HD_STOP_DISTANCE)
+          sd = get_stop_distance(v_ego, v_lead, stop_distance=RAM_HD_STOP_DISTANCE)
           x_obs = 80.0
           s = get_safe_obstacle_distance(v_ego, t_follow, 0.0)
           gap_error = (x_obs + shift[0]) - (s + STOP_DISTANCE)
           assert abs(gap_error - (x_obs - (s + sd))) < 1e-9
           danger = (x_obs + shift[0]) - factor[0] * (s + STOP_DISTANCE)
           assert abs(danger - (x_obs - LEAD_DANGER_FACTOR * (s + sd))) < 1e-9
-    # unchanged at a stop
-    shift, factor = get_stop_distance_params(np.array([0.0, 30.0]), np.array([0.0, 0.0]), 1.45)
-    assert np.all(shift == 0.0) and np.allclose(factor, LEAD_DANGER_FACTOR)
+    # Ram HD stop keeps 4.5 m, so the compiled 6 m solver is shifted by 1.5 m. Danger stays 0.75 of the faded distance.
+    shift, factor = get_stop_distance_params(np.array([0.0, 30.0]), np.array([0.0, 0.0]), 1.45, stop_distance=RAM_HD_STOP_DISTANCE)
+    assert np.allclose(shift, STOP_DISTANCE - RAM_HD_STOP_DISTANCE)
+    s = get_safe_obstacle_distance(np.array([0.0, 30.0]), 1.45, 0.0)
+    assert np.allclose(factor * (s + STOP_DISTANCE) - shift, LEAD_DANGER_FACTOR * (s + RAM_HD_STOP_DISTANCE))
+    # non-Ram-HD params, if asked for the compiled distance, do not shift at a stop
+    shift0, factor0 = get_stop_distance_params(np.array([0.0]), np.array([0.0]), 1.45)
+    assert np.all(shift0 == 0.0) and np.allclose(factor0, LEAD_DANGER_FACTOR)
 
   def test_off_by_default(self):
     assert LongitudinalMpc(DT_MDL).fade_stop_distance is False
@@ -99,14 +107,15 @@ class TestStopDistanceFade(OpenpilotTestCase):
         assert abs(gaps[True] - t_follow * v) < 0.2 * (t_follow * v) + 1.0, (p, v, gaps)
         assert 0.7 * STOP_DISTANCE < gaps[False] - gaps[True] < 1.3 * STOP_DISTANCE, (p, v, gaps)
 
-  def test_stop_behind_stopped_lead_unchanged(self):
-    # approaching a stopped lead: the full stopping distance is kept, so the gap and decel match the old behavior exactly
+  def test_stop_behind_stopped_lead_uses_ram_hd_gap(self):
+    # approaching a stopped lead: Ram HD comes to rest near 4.5 m. Non-Ram-HD stays near the compiled 6 m.
     for p in PERSONALITIES:
       for v0, gap0 in ((9.0, 60.0), (20.0, 140.0)):
         old = simulate(False, p, v0, gap0, lambda t: 0.0, 40.0)
         new = simulate(True, p, v0, gap0, lambda t: 0.0, 40.0)
-        np.testing.assert_allclose(new, old, atol=1e-6)
-        assert abs(new[0][-1] - STOP_DISTANCE) < 1.5  # sanity: comes to rest roughly STOP_DISTANCE back
+        assert abs(old[0][-1] - STOP_DISTANCE) < 1.5, (p, v0, old[0][-1])
+        assert abs(new[0][-1] - RAM_HD_STOP_DISTANCE) < 1.5, (p, v0, new[0][-1])
+        assert new[0][-1] < old[0][-1] - 0.5, (p, v0, old[0][-1], new[0][-1])
 
   def test_launch_from_stop_barely_changed(self):
     # lead pulls away from a stop. Below 1 m/s the commanded launch matches the old behavior to within 0.06 m/s^2
